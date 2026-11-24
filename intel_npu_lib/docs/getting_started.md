@@ -34,9 +34,6 @@ pip install openvino "numpy>=1.24"
 pip install --no-build-isolation --no-deps -e .
 ```
 
-* **Windows**: You can also run `.\build_npu.bat`
-* **Linux**: You can run `./build_npu.sh`
-
 Build knobs: `NPU_NO_BUILD_EXT=1` skips the native extension (pure-Python
 fallback), `NPU_VERBOSE_BUILD=1` prints OpenVINO discovery details, and
 `OPENVINO_DIR`/`INTEL_OPENVINO_DIR` point at a non-PyPI toolkit install.

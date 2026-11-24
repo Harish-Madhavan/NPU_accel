@@ -15,7 +15,7 @@ examples live in the repository root:
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install openvino "numpy>=1.24"
 
-# Windows (auto-configures MSVC): ..\build_npu.bat
+# Or use the cross-platform installer from the repo root: python ../install.py
 python setup.py build_ext --inplace
 pip install --no-build-isolation --no-deps -e .
 ```

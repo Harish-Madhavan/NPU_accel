@@ -217,6 +217,13 @@ class NPUGraphModule(torch.nn.Module):
             )
         )
         self._last_output_buf_ids = [[-1] * len(self.compiled_model.outputs) for _ in range(self.num_streams)]
+        num_inputs = len(self.compiled_model.inputs)
+        self._last_bound_copy: list[list[tuple[weakref.ref[torch.Tensor], int] | None]] = [
+            [None] * num_inputs for _ in range(self.num_streams)
+        ]
+        self._last_bound_shared: list[list[tuple[torch.Tensor, int, Any] | None]] = [
+            [None] * num_inputs for _ in range(self.num_streams)
+        ]
         self._fast_inputs: list[list[tuple[int, torch.Tensor, torch.dtype, tuple[int, ...]]] | None] = []
         copy_threshold = npu_config.copy_threshold_elements
         for req_idx in range(self.num_streams):
@@ -294,19 +301,32 @@ class NPUGraphModule(torch.nn.Module):
         args: tuple[Any, ...],
         keep_alive_out: list[Any] | None = None,
     ) -> None:
+        last_copy = self._last_bound_copy[idx]
+        last_shared = self._last_bound_shared[idx]
         fast_inputs = self._fast_inputs[idx]
         if fast_inputs is not None and keep_alive_out is None:
             try:
-                for arg_idx, target_view, target_dtype, target_shape in fast_inputs:
+                cpu_device = self.cpu_device
+                for i, (arg_idx, target_view, target_dtype, target_shape) in enumerate(fast_inputs):
                     val = args[arg_idx]
+                    prev_copy = last_copy[i]
+                    if (
+                        prev_copy is not None
+                        and prev_copy[0]() is val
+                        and prev_copy[1] == val._version
+                    ):
+                        continue
                     if (
                         val.dtype == target_dtype
                         and val.shape == target_shape
-                        and val.device == self.cpu_device
+                        and val.device == cpu_device
                         and val.is_contiguous()
                     ):
                         target_view.copy_(val)
+                        last_copy[i] = (weakref.ref(val), val._version)
+                        last_shared[i] = None
                     else:
+                        last_copy[i] = None
                         raise ValueError("Fallback to general binding")
                 return
             except Exception:
@@ -317,23 +337,38 @@ class NPUGraphModule(torch.nn.Module):
         input_torch_views = self.input_torch_views[idx]
         copy_threshold = npu_config.copy_threshold_elements
         get_view = self._get_numpy_view
+        cpu_device = self.cpu_device
         for i, (arg_idx, target_dtype, target_tdtype, is_static, target_size) in enumerate(input_meta):
             val = args[arg_idx]
+            is_tensor = isinstance(val, torch.Tensor)
             if is_static and target_size < copy_threshold:
+                last_shared[i] = None
+                if is_tensor:
+                    prev_copy = last_copy[i]
+                    if (
+                        prev_copy is not None
+                        and prev_copy[0]() is val
+                        and prev_copy[1] == val._version
+                    ):
+                        if keep_alive_out is not None:
+                            keep_alive_out.append(val)
+                        continue
                 target_view = input_torch_views[i]
                 if (
                     target_view is not None
-                    and isinstance(val, torch.Tensor)
-                    and val.device == self.cpu_device
+                    and is_tensor
+                    and val.device == cpu_device
                     and val.dtype == target_tdtype
                     and val.shape == target_view.shape
                     and val.is_contiguous()
                 ):
                     target_view.copy_(val)
+                    last_copy[i] = (weakref.ref(val), val._version)
                     if keep_alive_out is not None:
                         keep_alive_out.append(val)
                     continue
 
+                last_copy[i] = None
                 np_view, keep_obj = get_view(val, target_dtype, target_tdtype)
                 if keep_alive_out is not None:
                     keep_alive_out.append(keep_obj)
@@ -345,18 +380,35 @@ class NPUGraphModule(torch.nn.Module):
                         np_view = np_view.reshape(())
                 np.copyto(ov_tensor.data, np_view)
             else:
+                last_copy[i] = None
+                if is_tensor:
+                    prev_shared = last_shared[i]
+                    if (
+                        prev_shared is not None
+                        and prev_shared[0] is val
+                        and prev_shared[1] == val._version
+                    ):
+                        if keep_alive_out is not None:
+                            keep_alive_out.append(val)
+                        continue
                 np_view, keep_obj = get_view(val, target_dtype, target_tdtype)
                 if keep_alive_out is not None:
                     keep_alive_out.append(keep_obj)
                 try:
-                    infer_request.set_input_tensor(i, ov.Tensor(np_view, shared_memory=True))
+                    ov_tensor = ov.Tensor(np_view, shared_memory=True)
+                    infer_request.set_input_tensor(i, ov_tensor)
                 except RuntimeError:
                     expected_shape = list(self.compiled_model.inputs[i].get_partial_shape().get_shape())
                     if np_view.ndim == 0 and expected_shape == [1]:
                         np_view = np_view.reshape(1)
                     elif np_view.ndim == 1 and np_view.shape[0] == 1 and expected_shape == []:
                         np_view = np_view.reshape(())
-                    infer_request.set_input_tensor(i, ov.Tensor(np_view, shared_memory=True))
+                    ov_tensor = ov.Tensor(np_view, shared_memory=True)
+                    infer_request.set_input_tensor(i, ov_tensor)
+                if is_tensor and keep_obj is val:
+                    last_shared[i] = (val, val._version, ov_tensor)
+                else:
+                    last_shared[i] = None
 
     def _lease_outputs(self, infer_request: Any, idx: int = 0) -> list[torch.Tensor | None] | None:
         if not self.has_output_pools:

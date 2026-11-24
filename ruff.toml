@@ -9,7 +9,6 @@ ignore = [
     "F401",  # unused import
     "F403",  # unable to detect undefined names from star import
     "F405",  # name may be undefined from star imports
-    "F841",  # local variable assigned but never used
     "E741",  # ambiguous variable name
     "C901",  # too complex
     "W191",  # tab indentation

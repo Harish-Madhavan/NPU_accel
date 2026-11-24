@@ -4,19 +4,15 @@ This guide details how to build, test, and contribute to the **Intel NPU Acceler
 
 ---
 
-## 🏗️ Local Compilation & Windows Builder
+## 🏗️ Local Compilation & Cross-Platform Builder
 
-To build the native C++ library (`_C.pyd`) locally on Windows, we provide an optimized command script: **`build_npu.bat`** in the workspace root.
-
-This script automatically locates Visual Studio 2022's build tools (`vcvars64.bat`), configures the compiler SDK environments, and compiles the C++ codebase:
-```cmd
+To build and install the native C++ library (`_C.pyd` / `_C.so`) locally, use **`install.py`** in the workspace root:
+```bash
 # Execute local builder from the workspace root
-.\build_npu.bat
+python install.py --clean --test
 ```
 
-### 🔍 Compilation Logs & Success Validation
-*   All compilation outputs and warnings are redirected to `intel_npu_lib/build_log.txt`.
-*   The builder monitors compilation return codes (`%ERRORLEVEL%`). It prints a success message (`[SUCCESS] C++ Extension built...`) or blocks and alerts you of errors.
+Use `--no-install` to only rebuild the C++ extension in-place, `--pure-python` to skip C++ compilation, or `--verbose` for detailed compiler output.
 
 ---
 

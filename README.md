@@ -55,7 +55,7 @@ When you use `intel_npu_acceleration`, the following hardware optimizations are 
 ### Prerequisites
 - **Python** 3.10+ (3.11 / 3.12 recommended)
 - **Intel NPU driver** 31.0.100.x+ ([Intel Support](https://www.intel.com/content/www/us/en/support/articles/000095856/processors.html))
-- **Windows**: Visual Studio 2022 with *Desktop development with C++* (provides `cl.exe`), or run `build_npu.bat` which locates it via `vswhere`
+- **Windows**: Visual Studio 2022 with *Desktop development with C++* (provides `cl.exe`)
 - **Linux**: `sudo apt install build-essential python3-dev`
 
 ### Option 1 — Automated Installer (Recommended)
@@ -81,10 +81,6 @@ pip install openvino "numpy>=1.24"
 # Install package directly from the repository root
 pip install --no-build-isolation --no-deps -e .
 ```
-
-### Option 3 — OS-Specific Build Scripts
-* **Windows**: `.\build_npu.bat` (automatically locates Visual Studio 2022 and `vcvars64.bat`)
-* **Linux**: `./build_npu.sh` (detects `g++`/`clang++` and installs in editable mode)
 
 Environment knobs for the build:
 | Variable | Effect |
@@ -113,7 +109,7 @@ npu.self_test()  # Verifies hardware, PyTorch device placement, and numerics
 ### Troubleshooting
 | Symptom | Fix |
 | :--- | :--- |
-| `cl.exe not found` / MSVC error | Install VS 2022 *Desktop development with C++*, or run from a Developer Prompt / `build_npu.bat` |
+| `cl.exe not found` / MSVC error | Install VS 2022 *Desktop development with C++*, or run from a Developer Prompt / `python install.py` |
 | OpenVINO headers/libs not found (stub-mode warning) | `pip install "openvino>=2024.0.0"`, or set `OPENVINO_DIR` to a toolkit install |
 | `pip install -e .` downloads a huge CUDA torch | Pre-install CPU torch first: `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | Compiled-model cache grows unbounded | Set `INTEL_NPU_CACHE_DIR` (or `NPU_CACHE_DIR`) to a dedicated folder; prune with `python -m intel_npu_acceleration --clear-cache` |

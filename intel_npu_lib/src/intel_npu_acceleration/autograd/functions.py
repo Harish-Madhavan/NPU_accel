@@ -631,56 +631,44 @@ class NPUScaledDotProductAttention(torch.autograd.Function):
         return grad_query, grad_key, grad_value, None, None, None, None
 
 
-class NPUMSELoss(torch.autograd.Function):
-    """NPU-accelerated MSE loss with Autograd support."""
+def _make_loss_function(
+    name: str,
+    forward_fn,
+    backward_fn,
+    *,
+    diff_target: bool = False,
+) -> type:
+    """Build a ``torch.autograd.Function`` subclass for a 2-arg reduction loss."""
 
-    @staticmethod
-    def forward(ctx, pred, target, reduction="mean"):
-        ctx.save_for_backward(pred, target)
-        ctx.reduction = reduction
-        return F_npu.mse_loss(pred, target, reduction=reduction)
+    class _NPULossFunction(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, pred, target, reduction="mean"):
+            ctx.save_for_backward(pred, target)
+            ctx.reduction = reduction
+            return forward_fn(pred, target, reduction=reduction)
 
-    @staticmethod
-    def backward(ctx, grad_output):
-        pred, target = ctx.saved_tensors
-        grad_pred = F_npu.mse_loss_backward(grad_output, pred, target, reduction=ctx.reduction)
-        grad_target = -grad_pred
-        return grad_pred, grad_target, None
+        @staticmethod
+        def backward(ctx, grad_output):
+            pred, target = ctx.saved_tensors
+            grad_pred = backward_fn(grad_output, pred, target, reduction=ctx.reduction)
+            grad_target = -grad_pred if diff_target else None
+            return grad_pred, grad_target, None
 
-
-class NPUCrossEntropyLoss(torch.autograd.Function):
-    """NPU-accelerated Cross Entropy loss with Autograd support."""
-
-    @staticmethod
-    def forward(ctx, pred, target, reduction="mean"):
-        ctx.save_for_backward(pred, target)
-        ctx.reduction = reduction
-        return F_npu.cross_entropy_loss(pred, target, reduction=reduction)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        pred, target = ctx.saved_tensors
-        red = ctx.reduction
-        grad_pred = F_npu.cross_entropy_loss_backward(grad_output, pred, target, reduction=red)
-        return grad_pred, None, None
+    _NPULossFunction.__name__ = name
+    _NPULossFunction.__qualname__ = name
+    _NPULossFunction.__doc__ = f"NPU-accelerated {name[3:]} with Autograd support."
+    return _NPULossFunction
 
 
-class NPUL1Loss(torch.autograd.Function):
-    """NPU-accelerated L1 loss with Autograd support."""
-
-    @staticmethod
-    def forward(ctx, pred, target, reduction="mean"):
-        ctx.save_for_backward(pred, target)
-        ctx.reduction = reduction
-        return F_npu.l1_loss(pred, target, reduction=reduction)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        pred, target = ctx.saved_tensors
-        red = ctx.reduction
-        grad_pred = F_npu.l1_loss_backward(grad_output, pred, target, reduction=red)
-        grad_target = -grad_pred
-        return grad_pred, grad_target, None
+NPUMSELoss = _make_loss_function(
+    "NPUMSELoss", F_npu.mse_loss, F_npu.mse_loss_backward, diff_target=True
+)
+NPUCrossEntropyLoss = _make_loss_function(
+    "NPUCrossEntropyLoss", F_npu.cross_entropy_loss, F_npu.cross_entropy_loss_backward, diff_target=False
+)
+NPUL1Loss = _make_loss_function(
+    "NPUL1Loss", F_npu.l1_loss, F_npu.l1_loss_backward, diff_target=True
+)
 
 
 class NPUBCEWithLogitsLoss(torch.autograd.Function):

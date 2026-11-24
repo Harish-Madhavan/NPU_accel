@@ -87,7 +87,6 @@ ignore = [
     "F401",  # unused import (re-exports)
     "F403",  # star import
     "F405",  # undefined from star
-    "F841",  # unused variable (kept for clarity)
     "E741",  # ambiguous var name
     "C901",  # too complex (refactor gradually)
     "W191",  # tab indentation
@@ -96,8 +95,7 @@ ignore = [
     "A002",  # shadowing built-in in argument (standard PyTorch: input)
     "A004",  # shadowing built-in import (standard PyTorch: compile)
     "TID252", # relative imports from parent modules
-    "UP035",  # deprecated typing imports
-    "B904",   # raise from in except
+    "UP035", # deprecated typing imports
 ]
 
 [tool.ruff.lint.per-file-ignores]
