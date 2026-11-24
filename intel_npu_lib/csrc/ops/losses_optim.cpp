@@ -1,0 +1,358 @@
+#include "../include/ops.h"
+#include "../include/ops_common.h"
+
+#include <cmath>
+#include <limits>
+#include <openvino/opsets/opset1.hpp>
+#include <openvino/opsets/opset3.hpp>
+#include <openvino/opsets/opset4.hpp>
+#include <openvino/opsets/opset5.hpp>
+#include <openvino/opsets/opset8.hpp>
+#include <openvino/opsets/opset13.hpp>
+
+torch::Tensor npu_mse_loss(torch::Tensor pred, torch::Tensor target, int64_t reduction) {
+    std::string key = get_key("mse_loss", {pred, target}, std::to_string(reduction));
+    auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(pred), get_ov_shape(pred));
+    auto arg_t = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(target), get_ov_shape(target));
+    auto diff = std::make_shared<ov::opset1::Subtract>(arg_p, arg_t);
+    auto sq = std::make_shared<ov::opset1::Multiply>(diff, diff);
+    std::shared_ptr<ov::Node> result = sq;
+    if (reduction == 1) {
+        std::vector<int64_t> axes(pred.dim());
+        std::iota(axes.begin(), axes.end(), 0);
+        auto axes_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
+        result = std::make_shared<ov::opset1::ReduceMean>(sq, axes_c, false);
+    } else if (reduction == 2) {
+        std::vector<int64_t> axes(pred.dim());
+        std::iota(axes.begin(), axes.end(), 0);
+        auto axes_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
+        result = std::make_shared<ov::opset1::ReduceSum>(sq, axes_c, false);
+    }
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{arg_p, arg_t});
+    return execute_op(key, model, {pred, target});
+}
+
+torch::Tensor npu_mse_loss_backward(torch::Tensor grad_output, torch::Tensor pred, torch::Tensor target, int64_t reduction) {
+    std::string key = get_key("mse_loss_backward", {grad_output, pred, target}, std::to_string(reduction));
+    auto arg_g = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad_output), get_ov_shape(grad_output));
+    auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(pred), get_ov_shape(pred));
+    auto arg_t = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(target), get_ov_shape(target));
+    auto diff = std::make_shared<ov::opset1::Subtract>(arg_p, arg_t);
+    
+    float scale_val = 2.0f;
+    if (reduction == 1) {
+        scale_val = 2.0f / static_cast<float>(pred.numel());
+    }
+    auto scale = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {scale_val});
+    auto grad = std::make_shared<ov::opset1::Multiply>(std::make_shared<ov::opset1::Multiply>(scale, diff), arg_g);
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{grad}, ov::ParameterVector{arg_g, arg_p, arg_t});
+    return execute_op(key, model, {grad_output, pred, target});
+}
+
+torch::Tensor npu_cross_entropy_loss(torch::Tensor pred, torch::Tensor target, int64_t reduction) {
+    std::string key = get_key("cross_entropy_loss", {pred, target}, std::to_string(reduction));
+    auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(pred), get_ov_shape(pred));
+    auto arg_t = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(target), get_ov_shape(target));
+
+    auto log_sm = std::make_shared<ov::opset5::LogSoftmax>(arg_p, -1);
+
+    std::shared_ptr<ov::Node> nll;
+    if (target.dim() == pred.dim()) {
+        auto prod = std::make_shared<ov::opset1::Multiply>(arg_t, log_sm);
+        auto neg_one = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {-1.0f});
+        auto axes_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        nll = std::make_shared<ov::opset1::Multiply>(
+            neg_one,
+            std::make_shared<ov::opset1::ReduceSum>(prod, axes_c, false)
+        );
+    } else {
+        int64_t num_classes = pred.size(-1);
+        auto depth_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{}, {num_classes});
+        auto on_c = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {1.0f});
+        auto off_c = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {0.0f});
+        auto one_hot = std::make_shared<ov::opset1::OneHot>(arg_t, depth_c, on_c, off_c, -1);
+
+        auto prod = std::make_shared<ov::opset1::Multiply>(one_hot, log_sm);
+        auto neg_one = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {-1.0f});
+        auto axes_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        nll = std::make_shared<ov::opset1::Multiply>(
+            neg_one,
+            std::make_shared<ov::opset1::ReduceSum>(prod, axes_c, false)
+        );
+    }
+
+    std::shared_ptr<ov::Node> result = nll;
+    if (reduction == 1) {
+        std::vector<int64_t> axes(target.dim());
+        std::iota(axes.begin(), axes.end(), 0);
+        auto axes_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
+        result = std::make_shared<ov::opset1::ReduceMean>(nll, axes_c, false);
+    } else if (reduction == 2) {
+        std::vector<int64_t> axes(target.dim());
+        std::iota(axes.begin(), axes.end(), 0);
+        auto axes_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
+        result = std::make_shared<ov::opset1::ReduceSum>(nll, axes_c, false);
+    }
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{arg_p, arg_t});
+    return execute_op(key, model, {pred, target});
+}
+
+torch::Tensor npu_cross_entropy_loss_backward(torch::Tensor grad_output, torch::Tensor pred, torch::Tensor target, int64_t reduction) {
+    std::string key = get_key("cross_entropy_loss_backward", {grad_output, pred, target}, std::to_string(reduction));
+    auto arg_g = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad_output), get_ov_shape(grad_output));
+    auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(pred), get_ov_shape(pred));
+    auto arg_t = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(target), get_ov_shape(target));
+
+    auto sm = std::make_shared<ov::opset1::Softmax>(arg_p, -1);
+
+    std::shared_ptr<ov::Node> target_one_hot;
+    if (target.dim() == pred.dim()) {
+        target_one_hot = arg_t;
+    } else {
+        int64_t num_classes = pred.size(-1);
+        auto depth_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{}, {num_classes});
+        auto on_c = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {1.0f});
+        auto off_c = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {0.0f});
+        target_one_hot = std::make_shared<ov::opset1::OneHot>(arg_t, depth_c, on_c, off_c, -1);
+    }
+
+    auto diff = std::make_shared<ov::opset1::Subtract>(sm, target_one_hot);
+
+    std::shared_ptr<ov::Node> scaled_diff = diff;
+    if (reduction == 1) {
+        float n_val = static_cast<float>(pred.dim() > 1 ? pred.size(0) : 1);
+        auto scale_c = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {1.0f / n_val});
+        scaled_diff = std::make_shared<ov::opset1::Multiply>(diff, scale_c);
+    }
+
+    auto grad = std::make_shared<ov::opset1::Multiply>(scaled_diff, arg_g);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{grad}, ov::ParameterVector{arg_g, arg_p, arg_t});
+    return execute_op(key, model, {grad_output, pred, target});
+}
+
+torch::Tensor npu_l1_loss(torch::Tensor pred, torch::Tensor target, int64_t reduction) {
+    std::string key = get_key("l1_loss", {pred, target}, std::to_string(reduction));
+    auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(pred), get_ov_shape(pred));
+    auto arg_t = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(target), get_ov_shape(target));
+
+    auto diff = std::make_shared<ov::opset1::Subtract>(arg_p, arg_t);
+    auto abs_diff = std::make_shared<ov::opset1::Abs>(diff);
+
+    std::shared_ptr<ov::Node> result = abs_diff;
+    if (reduction == 1) {
+        std::vector<int64_t> axes(pred.dim());
+        std::iota(axes.begin(), axes.end(), 0);
+        auto axes_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
+        result = std::make_shared<ov::opset1::ReduceMean>(abs_diff, axes_c, false);
+    } else if (reduction == 2) {
+        std::vector<int64_t> axes(pred.dim());
+        std::iota(axes.begin(), axes.end(), 0);
+        auto axes_c = ov::opset1::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes);
+        result = std::make_shared<ov::opset1::ReduceSum>(abs_diff, axes_c, false);
+    }
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{arg_p, arg_t});
+    return execute_op(key, model, {pred, target});
+}
+
+torch::Tensor npu_l1_loss_backward(torch::Tensor grad_output, torch::Tensor pred, torch::Tensor target, int64_t reduction) {
+    std::string key = get_key("l1_loss_backward", {grad_output, pred, target}, std::to_string(reduction));
+    auto arg_g = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad_output), get_ov_shape(grad_output));
+    auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(pred), get_ov_shape(pred));
+    auto arg_t = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(target), get_ov_shape(target));
+
+    auto diff = std::make_shared<ov::opset1::Subtract>(arg_p, arg_t);
+    auto sgn = std::make_shared<ov::opset1::Sign>(diff);
+
+    std::shared_ptr<ov::Node> scaled_sgn = sgn;
+    if (reduction == 1) {
+        float n_val = static_cast<float>(pred.numel());
+        auto scale_c = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {1.0f / n_val});
+        scaled_sgn = std::make_shared<ov::opset1::Multiply>(sgn, scale_c);
+    }
+
+    auto grad = std::make_shared<ov::opset1::Multiply>(scaled_sgn, arg_g);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{grad}, ov::ParameterVector{arg_g, arg_p, arg_t});
+    return execute_op(key, model, {grad_output, pred, target});
+}
+
+static std::vector<torch::Tensor> npu_adam_step_impl(torch::Tensor param, torch::Tensor grad,
+                                                     torch::Tensor exp_avg, torch::Tensor exp_avg_sq,
+                                                     double lr, double beta1, double beta2, double eps,
+                                                     double weight_decay, int64_t step,
+                                                     bool decoupled_weight_decay) {
+    const std::string op_name = decoupled_weight_decay ? "adamw_step" : "adam_step";
+    std::string extra = std::to_string(lr) + "_" + std::to_string(beta1) + "_" +
+                        std::to_string(beta2) + "_" + std::to_string(eps) + "_" +
+                        std::to_string(weight_decay) + "_" + std::to_string(step);
+    std::string key = get_key(op_name, {param, grad, exp_avg, exp_avg_sq}, extra);
+
+    auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(param), get_ov_shape(param));
+    auto arg_g = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad), get_ov_shape(grad));
+    auto arg_m = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(exp_avg), get_ov_shape(exp_avg));
+    auto arg_v = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(exp_avg_sq), get_ov_shape(exp_avg_sq));
+
+    auto elem_type = arg_p->get_element_type();
+
+    // Coupled weight decay (Adam) folds weight_decay * param into effective_grad;
+    // decoupled weight decay (AdamW) keeps pure gradient and decays param directly below.
+    std::shared_ptr<ov::Node> effective_grad = arg_g;
+    if (!decoupled_weight_decay && weight_decay != 0.0) {
+        auto wd_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(weight_decay)});
+        effective_grad = std::make_shared<ov::opset1::Add>(arg_g, std::make_shared<ov::opset1::Multiply>(wd_c, arg_p));
+    }
+
+    // m_t = beta1 * m_{t-1} + (1 - beta1) * g
+    auto b1_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(beta1)});
+    auto b1_inv = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(1.0 - beta1)});
+    auto new_m = std::make_shared<ov::opset1::Add>(
+        std::make_shared<ov::opset1::Multiply>(b1_c, arg_m),
+        std::make_shared<ov::opset1::Multiply>(b1_inv, effective_grad)
+    );
+
+    // v_t = beta2 * v_{t-1} + (1 - beta2) * g^2
+    auto b2_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(beta2)});
+    auto b2_inv = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(1.0 - beta2)});
+    auto g_sq = std::make_shared<ov::opset1::Multiply>(effective_grad, effective_grad);
+    auto new_v = std::make_shared<ov::opset1::Add>(
+        std::make_shared<ov::opset1::Multiply>(b2_c, arg_v),
+        std::make_shared<ov::opset1::Multiply>(b2_inv, g_sq)
+    );
+
+    // Bias corrections
+    float bias_correction1 = static_cast<float>(1.0 - std::pow(beta1, step));
+    float bias_correction2 = static_cast<float>(1.0 - std::pow(beta2, step));
+    auto bc1_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {bias_correction1});
+    auto bc2_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {bias_correction2});
+
+    auto m_hat = std::make_shared<ov::opset1::Divide>(new_m, bc1_c);
+    auto v_hat = std::make_shared<ov::opset1::Divide>(new_v, bc2_c);
+
+    // p_t = p_{t-1} - lr * (m_hat / (sqrt(v_hat) + eps))
+    auto eps_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(eps)});
+    auto sqrt_v = std::make_shared<ov::opset1::Sqrt>(v_hat);
+    auto denom = std::make_shared<ov::opset1::Add>(sqrt_v, eps_c);
+    auto step_val = std::make_shared<ov::opset1::Divide>(m_hat, denom);
+
+    auto lr_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(lr)});
+    auto update = std::make_shared<ov::opset1::Multiply>(lr_c, step_val);
+
+    std::shared_ptr<ov::Node> base_p = arg_p;
+    if (decoupled_weight_decay && weight_decay != 0.0) {
+        float factor = static_cast<float>(1.0 - lr * weight_decay);
+        auto factor_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {factor});
+        base_p = std::make_shared<ov::opset1::Multiply>(arg_p, factor_c);
+    }
+    auto new_p = std::make_shared<ov::opset1::Subtract>(base_p, update);
+
+    auto model = std::make_shared<ov::Model>(
+        ov::OutputVector{new_p, new_m, new_v},
+        ov::ParameterVector{arg_p, arg_g, arg_m, arg_v}
+    );
+
+    // Execute single fused multi-output optimizer step on Level Zero NPU
+    return execute_multi_output_op(key, model, {param, grad, exp_avg, exp_avg_sq});
+}
+
+std::vector<torch::Tensor> npu_adam_step(torch::Tensor param, torch::Tensor grad,
+                                         torch::Tensor exp_avg, torch::Tensor exp_avg_sq,
+                                         double lr, double beta1, double beta2, double eps,
+                                         double weight_decay, int64_t step) {
+    return npu_adam_step_impl(param, grad, exp_avg, exp_avg_sq, lr, beta1, beta2, eps, weight_decay, step, false);
+}
+
+std::vector<torch::Tensor> npu_adamw_step(torch::Tensor param, torch::Tensor grad,
+                                          torch::Tensor exp_avg, torch::Tensor exp_avg_sq,
+                                          double lr, double beta1, double beta2, double eps,
+                                          double weight_decay, int64_t step) {
+    return npu_adam_step_impl(param, grad, exp_avg, exp_avg_sq, lr, beta1, beta2, eps, weight_decay, step, true);
+}
+
+std::vector<torch::Tensor> npu_sgd_step(torch::Tensor param, torch::Tensor grad,
+                                        torch::Tensor momentum_buffer, double lr,
+                                        double momentum, double weight_decay,
+                                        double dampening, bool nesterov, bool has_momentum_buffer) {
+    std::string extra;
+    extra.reserve(64);
+    extra += std::to_string(lr);
+    extra += "_";
+    extra += std::to_string(momentum);
+    extra += "_";
+    extra += std::to_string(weight_decay);
+    extra += "_";
+    extra += std::to_string(dampening);
+    extra += "_";
+    extra += nesterov ? "1" : "0";
+    extra += "_";
+    extra += has_momentum_buffer ? "1" : "0";
+
+    auto elem_type = torch_dtype_to_ov(param);
+    auto p_shape = get_ov_shape(param);
+    auto g_shape = get_ov_shape(grad);
+
+    auto arg_p = std::make_shared<ov::opset1::Parameter>(elem_type, p_shape);
+    auto arg_g = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad), g_shape);
+
+    std::shared_ptr<ov::Node> effective_grad = arg_g;
+    if (weight_decay != 0.0) {
+        auto wd_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(weight_decay)});
+        auto decay = std::make_shared<ov::opset1::Multiply>(arg_p, wd_c);
+        effective_grad = std::make_shared<ov::opset1::Add>(arg_g, decay);
+    }
+
+    auto lr_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(lr)});
+
+    if (momentum != 0.0) {
+        std::shared_ptr<ov::Node> new_buf;
+        ov::ParameterVector params = {arg_p, arg_g};
+        std::vector<torch::Tensor> inputs = {param, grad};
+
+        if (!has_momentum_buffer) {
+            new_buf = effective_grad;
+        } else {
+            auto buf_shape = get_ov_shape(momentum_buffer);
+            auto arg_buf = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(momentum_buffer), buf_shape);
+            params.push_back(arg_buf);
+            inputs.push_back(momentum_buffer);
+
+            auto mom_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(momentum)});
+            auto damp_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(1.0 - dampening)});
+
+            auto term1 = std::make_shared<ov::opset1::Multiply>(arg_buf, mom_c);
+            auto term2 = std::make_shared<ov::opset1::Multiply>(effective_grad, damp_c);
+            new_buf = std::make_shared<ov::opset1::Add>(term1, term2);
+        }
+
+        std::shared_ptr<ov::Node> update_dir;
+        if (nesterov) {
+            auto mom_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(momentum)});
+            auto nest_term = std::make_shared<ov::opset1::Multiply>(new_buf, mom_c);
+            update_dir = std::make_shared<ov::opset1::Add>(effective_grad, nest_term);
+        } else {
+            update_dir = new_buf;
+        }
+
+        auto step_val = std::make_shared<ov::opset1::Multiply>(update_dir, lr_c);
+        auto new_p = std::make_shared<ov::opset1::Subtract>(arg_p, step_val);
+
+        std::string key = get_key("sgd_step", inputs, extra);
+        auto model = std::make_shared<ov::Model>(
+            ov::OutputVector{new_p, new_buf},
+            params
+        );
+        return execute_multi_output_op(key, model, inputs);
+    } else {
+        auto step_val = std::make_shared<ov::opset1::Multiply>(effective_grad, lr_c);
+        auto new_p = std::make_shared<ov::opset1::Subtract>(arg_p, step_val);
+
+        std::string key = get_key("sgd_step", {param, grad}, extra);
+        auto model = std::make_shared<ov::Model>(
+            ov::OutputVector{new_p},
+            ov::ParameterVector{arg_p, arg_g}
+        );
+        auto out_p = execute_op(key, model, {param, grad});
+        return {out_p, momentum_buffer};
+    }
+}

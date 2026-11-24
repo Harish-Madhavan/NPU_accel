@@ -44,7 +44,13 @@ def get_sources():
     sources = [
         "csrc/bindings.cpp",
         "csrc/device.cpp",
-        "csrc/ops.cpp",
+        "csrc/ops_common.cpp",
+        "csrc/ops/elementwise.cpp",
+        "csrc/ops/linalg.cpp",
+        "csrc/ops/nn.cpp",
+        "csrc/ops/tensor.cpp",
+        "csrc/ops/llm.cpp",
+        "csrc/ops/losses_optim.cpp",
     ]
     here = os.path.dirname(os.path.abspath(__file__))
     missing = [s for s in sources if not os.path.isfile(os.path.join(here, s))]

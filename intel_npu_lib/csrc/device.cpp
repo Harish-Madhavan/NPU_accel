@@ -198,6 +198,11 @@ void NPUBackend::setEagerDevice(const std::string& device) {
 // Model cache — double-checked locking so compilation runs outside the mutex
 // ---------------------------------------------------------------------------
 
+bool NPUBackend::hasCachedModel(const std::string& key) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_model_cache.find(key) != m_model_cache.end();
+}
+
 ov::CompiledModel NPUBackend::getOrCompileModel(const std::string& key,
                                                 std::shared_ptr<ov::Model> model) {
     // --- Fast path: cache hit (holds lock only for the lookup) ---

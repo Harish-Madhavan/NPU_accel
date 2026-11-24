@@ -61,6 +61,11 @@ public:
     bool hasZeroContext() const;
 
     /**
+     * @brief Check whether a compiled model for the given key is already in cache.
+     */
+    bool hasCachedModel(const std::string& key);
+
+    /**
      * @brief Retrieve a compiled model from cache, or compile and cache it.
      * @param key Unique cache key identifier.
      * @param model OpenVINO model topology.
