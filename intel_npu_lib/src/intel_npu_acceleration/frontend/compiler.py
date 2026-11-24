@@ -512,6 +512,148 @@ def _compile_with_ladder(
         return _try_compile_once(core, ov_model, target_device, {})
 
 
+def _find_unsupported_nodes(traced: torch.fx.GraphModule, model: torch.nn.Module) -> list[str]:
+    """Return human-readable descriptions of FX nodes not supported by OpRegistry."""
+    from intel_npu_acceleration.registry import OpRegistry
+
+    unsupported: list[str] = []
+    for node in traced.graph.nodes:
+        if node.op in ("placeholder", "output", "get_attr"):
+            continue
+        if not OpRegistry.is_node_supported(node, model):
+            unsupported.append(f"{node.name} ({node.op}: {node.target})")
+    return unsupported
+
+
+def _build_graph_cache_key(
+    traced: torch.fx.GraphModule,
+    model: torch.nn.Module,
+    example_input_tuple: tuple,
+    preprocess_config: dict | None,
+    stateful: bool,
+    performance_hint: str,
+    num_streams: int,
+    precision: str,
+    clone_outputs: bool,
+) -> str:
+    """Compute a deterministic SHA-256 cache key for a traced FX graph and compile config."""
+    input_meta = [
+        (tuple(t.shape), str(t.dtype)) if isinstance(t, torch.Tensor) else type(t).__name__
+        for t in example_input_tuple
+    ]
+    key_raw = (
+        f"graph-cache-v2_{traced.graph}_{input_meta}_{preprocess_config}_{stateful}_"
+        f"{performance_hint}_{num_streams}_{precision}_{clone_outputs}_"
+        f"weights={_model_state_fingerprint(model)}_"
+        f"torch={torch.__version__}_openvino={ov.__version__}_"
+        f"platform={platform.platform()}"
+    )
+    return hashlib.sha256(key_raw.encode()).hexdigest()
+
+
+def _lookup_graph_cache(
+    key: str,
+    performance_hint: str,
+    num_streams: int,
+    clone_outputs: bool,
+    all_placeholder_names: list[str],
+) -> NPUGraphModule | None:
+    """Return a cached NPUGraphModule on hit (updating LRU order), or None on miss."""
+    with _GRAPH_CACHE_LOCK:
+        if key not in _GRAPH_CACHE:
+            return None
+        logger.info("Cache hit! Using pre-compiled graph model.")
+        compiled_entry = _GRAPH_CACHE.pop(key)
+        _GRAPH_CACHE[key] = compiled_entry
+        return NPUGraphModule(
+            compiled_entry["model"],
+            compiled_entry["input_names"],
+            performance_hint,
+            num_streams,
+            clone_outputs,
+            all_placeholder_names=all_placeholder_names,
+        )
+
+
+def _schedule_disk_cache_cleanup() -> None:
+    """Run old disk-cache blob pruning in a background daemon thread."""
+    try:
+        max_mb = npu_config.disk_cache_cleanup_size_mb
+        max_files = npu_config.disk_cache_cleanup_files
+
+        def _cleanup() -> None:
+            try:
+                npu_lib.clean_old_cache(max_size_mb=max_mb, max_files=max_files)
+            except Exception as e:
+                logger.debug("Disk cache cleanup failed: %s", e)
+
+        threading.Thread(target=_cleanup, name="npu-cache-cleanup", daemon=True).start()
+    except Exception as e:
+        logger.debug("Disk cache cleanup scheduling failed: %s", e)
+
+
+def _compile_and_cache_ov(
+    key: str,
+    model: torch.nn.Module,
+    traced: torch.fx.GraphModule,
+    example_input_tuple: tuple,
+    performance_hint: str,
+    num_streams: int,
+    clone_outputs: bool,
+    preprocess_config: dict | None,
+    stateful: bool,
+    precision: str,
+    all_placeholder_names: list[str],
+) -> NPUGraphModule:
+    """Convert traced model to OpenVINO IR, apply PPP, compile on NPU/CPU, and cache."""
+    ov_model, _, _, _ = _trace_and_convert_to_ov(
+        model,
+        example_input_tuple,
+        stateful=stateful,
+        precision=precision,
+        traced=traced,
+        example_input_tuple=example_input_tuple,
+    )
+
+    if preprocess_config:
+        try:
+            ov_model = apply_pre_post_processing(ov_model, preprocess_config)
+            logger.info("Successfully offloaded Pre-Post Processing (PPP) pipeline to NPU hardware.")
+        except Exception as e:
+            logger.warning(f"Failed to apply PrePostProcessor: {e}. Proceeding with standard NPU graph.")
+
+    core = _get_core()
+    if not any("NPU" in d for d in core.available_devices):
+        logger.warning("Intel NPU not detected. Falling back to CPU for execution.")
+        target_device = "CPU"
+        config: dict[str, Any] = {}
+    else:
+        target_device = "NPU"
+        config = _build_npu_config(performance_hint, num_streams, precision)
+
+    logger.info(f"Compiling model for {target_device}...")
+    compiled = _compile_with_ladder(
+        core, ov_model, target_device, performance_hint, num_streams, precision, config
+    )
+
+    input_names = [p.any_name for p in ov_model.inputs]
+    with _GRAPH_CACHE_LOCK:
+        if len(_GRAPH_CACHE) >= _MAX_GRAPH_CACHE_SIZE:
+            _GRAPH_CACHE.popitem(last=False)
+        _GRAPH_CACHE[key] = {"model": compiled, "input_names": input_names}
+
+    _schedule_disk_cache_cleanup()
+
+    return NPUGraphModule(
+        compiled,
+        input_names,
+        performance_hint,
+        num_streams,
+        clone_outputs,
+        all_placeholder_names=all_placeholder_names,
+    )
+
+
 def compile(model: torch.nn.Module, example_input: Any, *args: Any, **kwargs: Any) -> torch.nn.Module:
     """Compile a PyTorch model for hardware-accelerated execution on Intel NPU.
 
@@ -610,21 +752,11 @@ def compile_to_npu(
 
     logger.info("Starting NPU Compilation...")
     try:
-        # Trace the model into GraphModule first (solely for cache key generation and topological analysis)
         traced = _trace_model(model)
-
         example_input_tuple = _sanitize_dynamo_inputs(_to_example_tuple(example_input))
 
-        # Check for unsupported nodes to enable hybrid partitioning fallback
-        from intel_npu_acceleration.registry import OpRegistry
-        unsupported_nodes = []
-        for node in traced.graph.nodes:
-            if node.op in ["placeholder", "output", "get_attr"]:
-                continue
-            if not OpRegistry.is_node_supported(node, model):
-                unsupported_nodes.append(f"{node.name} ({node.op}: {node.target})")
-
-        if len(unsupported_nodes) > 0:
+        unsupported_nodes = _find_unsupported_nodes(traced, model)
+        if unsupported_nodes:
             if strict:
                 raise NPUCompilationError(
                     f"Unsupported operators detected in strict compilation mode: {', '.join(unsupported_nodes)}"
@@ -646,109 +778,23 @@ def compile_to_npu(
                 preprocess_config=preprocess_config,
             )
 
-        # 1. Generate Cache Key (include perf and precision to avoid false hits)
-        graph_str = str(traced.graph)
-        input_meta = []
-        for t in example_input_tuple:
-            if isinstance(t, torch.Tensor):
-                input_meta.append((tuple(t.shape), str(t.dtype)))
-            else:
-                input_meta.append(type(t).__name__)
-        key_raw = (
-            f"graph-cache-v2_{graph_str}_{input_meta}_{preprocess_config}_{stateful}_"
-            f"{performance_hint}_{num_streams}_{precision}_{clone_outputs}_"
-            f"weights={_model_state_fingerprint(model)}_"
-            f"torch={torch.__version__}_openvino={ov.__version__}_"
-            f"platform={platform.platform()}"
+        key = _build_graph_cache_key(
+            traced, model, example_input_tuple, preprocess_config,
+            stateful, performance_hint, num_streams, precision, clone_outputs,
         )
-        key = hashlib.sha256(key_raw.encode()).hexdigest()
         logger.debug(f"Generated Graph cache key: {key}")
 
-        # Check Cache (thread-safe)
         all_placeholder_names = [node.name for node in traced.graph.nodes if node.op == "placeholder"]
-
-        with _GRAPH_CACHE_LOCK:
-            if key in _GRAPH_CACHE:
-                logger.info("Cache hit! Using pre-compiled graph model.")
-                compiled_entry = _GRAPH_CACHE.pop(key)
-                _GRAPH_CACHE[key] = compiled_entry
-                return NPUGraphModule(
-                    compiled_entry["model"],
-                    compiled_entry["input_names"],
-                    performance_hint,
-                    num_streams,
-                    clone_outputs,
-                    all_placeholder_names=all_placeholder_names,
-                )
-
-        # 2. Trace, convert, and optimize via the shared pipeline
-        # (trace inputs are reused: no retracing, Dynamo sanitization preserved)
-        ov_model, _, _, _ = _trace_and_convert_to_ov(
-            model,
-            example_input_tuple,
-            stateful=stateful,
-            precision=precision,
-            traced=traced,
-            example_input_tuple=example_input_tuple,
+        cached = _lookup_graph_cache(
+            key, performance_hint, num_streams, clone_outputs, all_placeholder_names
         )
+        if cached is not None:
+            return cached
 
-        # 3. Apply PrePostProcessor (PPP) to offload layout/type transpositions and normalizations to NPU
-        if preprocess_config:
-            try:
-                ov_model = apply_pre_post_processing(ov_model, preprocess_config)
-                logger.info("Successfully offloaded Pre-Post Processing (PPP) pipeline to NPU hardware.")
-            except Exception as e:
-                logger.warning(f"Failed to apply PrePostProcessor: {e}. Proceeding with standard NPU graph.")
-
-        core = _get_core()
-
-        # Check for NPU availability
-        available_devices = core.available_devices
-        target_device = "NPU"
-        if not any("NPU" in d for d in available_devices):
-            logger.warning("Intel NPU not detected. Falling back to CPU for execution.")
-            target_device = "CPU"
-            config = {}
-        else:
-            # NPU available — Level Zero hardware acceleration & performance hints
-            config = _build_npu_config(performance_hint, num_streams, precision)
-
-        logger.info(f"Compiling model for {target_device}...")
-        compiled = _compile_with_ladder(
-            core, ov_model, target_device, performance_hint, num_streams, precision, config
-        )
-
-        # 4. Cache Management (thread-safe)
-        input_names = [p.any_name for p in ov_model.inputs]
-        with _GRAPH_CACHE_LOCK:
-            if len(_GRAPH_CACHE) >= _MAX_GRAPH_CACHE_SIZE:
-                _GRAPH_CACHE.popitem(last=False)
-            _GRAPH_CACHE[key] = {"model": compiled, "input_names": input_names}
-
-        # Auto-clean old disk-cache blobs off the critical path: the walk over
-        # the cache dir is pure I/O, so run it in a daemon thread and return
-        # the compiled module immediately.
-        try:
-            _max_mb = npu_config.disk_cache_cleanup_size_mb
-            _max_files = npu_config.disk_cache_cleanup_files
-
-            def _cleanup() -> None:
-                try:
-                    npu_lib.clean_old_cache(max_size_mb=_max_mb, max_files=_max_files)
-                except Exception as e:
-                    logger.debug("Disk cache cleanup failed: %s", e)
-
-            threading.Thread(target=_cleanup, name="npu-cache-cleanup", daemon=True).start()
-        except Exception as e:
-            logger.debug("Disk cache cleanup scheduling failed: %s", e)
-
-        return NPUGraphModule(
-            compiled,
-            input_names,
-            performance_hint,
-            num_streams,
-            clone_outputs,
-            all_placeholder_names=all_placeholder_names,
+        return _compile_and_cache_ov(
+            key, model, traced, example_input_tuple, performance_hint,
+            num_streams, clone_outputs, preprocess_config, stateful, precision,
+            all_placeholder_names,
         )
 
     except Exception as e:
