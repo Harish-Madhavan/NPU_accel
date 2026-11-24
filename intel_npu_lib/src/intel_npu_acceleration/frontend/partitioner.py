@@ -1,3 +1,4 @@
+import copy
 import logging
 from typing import Any
 
@@ -11,19 +12,7 @@ logger = logging.getLogger(__name__)
 
 def _is_node_supported(node: torch.fx.Node, root_model: torch.nn.Module) -> bool:
     """Check if an FX graph node is supported by the OpRegistry."""
-    if node.op == "call_function":
-        return OpRegistry.is_function_supported(node.target)
-    if node.op == "call_method":
-        return OpRegistry.is_method_supported(node.target)
-    if node.op == "call_module":
-        target_sub = root_model
-        try:
-            for atom in str(node.target).split("."):
-                target_sub = getattr(target_sub, atom)
-        except AttributeError:
-            return False
-        return OpRegistry.get_module(type(target_sub)) is not None
-    return True
+    return OpRegistry.is_node_supported(node, root_model)
 
 
 # Dynamo-injected boilerplate with no numerical effect on inference.
@@ -98,13 +87,23 @@ def _calibrate_children(parent: Any, example_inputs: tuple) -> tuple[dict, dict]
 
         return hook
 
-    for name, child in parent.named_children():
+    try:
+        calibration_parent = copy.deepcopy(parent)
+    except Exception as exc:
+        logger.warning(
+            "Skipping partition calibration because the module could not be "
+            "copied safely (%s).",
+            exc,
+        )
+        return {}, {}
+
+    for name, child in calibration_parent.named_children():
         hooks.append(child.register_forward_pre_hook(make_pre_hook(name)))
         hooks.append(child.register_forward_hook(make_post_hook(name)))
 
     with torch.no_grad():
         try:
-            parent(*example_inputs)
+            calibration_parent(*example_inputs)
         except Exception as e:
             logger.debug(f"Calibration forward pass notice: {e}")
         finally:

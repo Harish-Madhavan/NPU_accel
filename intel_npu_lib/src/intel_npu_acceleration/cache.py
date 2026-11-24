@@ -16,8 +16,10 @@ __all__ = [
     "clean_old_cache",
 ]
 
+import contextlib
 import logging
 import os
+import tempfile
 import threading
 import time
 
@@ -26,6 +28,35 @@ logger = logging.getLogger("intel_npu_acceleration.cache")
 _CACHE_DIR: str | None = None
 _LAST_CLEANUP_TIME: float = 0.0
 _CACHE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _process_cache_lock(cache_dir: str):
+    """Serialize cache writes, reads, and pruning across processes."""
+    os.makedirs(cache_dir, exist_ok=True)
+    lock_path = os.path.join(cache_dir, ".npu-cache.lock")
+    with open(lock_path, "a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(lock_file.fileno()).st_size == 0:
+                lock_file.write(b"0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _init_default_cache() -> None:
@@ -255,6 +286,8 @@ def clean_old_cache(max_size_mb: int = 2048, max_files: int = 10000) -> None:
                 for name in filenames:
                     file_path = os.path.join(root, name)
                     try:
+                        if name == ".npu-cache.lock":
+                            continue
                         stat = os.stat(file_path)
                         files.append((file_path, stat.st_mtime, stat.st_size))
                     except Exception:
@@ -270,17 +303,18 @@ def clean_old_cache(max_size_mb: int = 2048, max_files: int = 10000) -> None:
             files.sort(key=lambda x: x[1])
 
             removed = 0
-            for file_path, _, size in files:
-                if total_size <= max_bytes and (len(files) - removed) <= max_files:
-                    break
-                try:
-                    os.remove(file_path)
-                    total_size -= size
-                    removed += 1
-                except Exception as e:
-                    logger.debug(
-                        f"Failed to remove cache file {os.path.basename(file_path)}: {e}"
-                    )
+            with _process_cache_lock(cache_dir):
+                for file_path, _, size in files:
+                    if total_size <= max_bytes and (len(files) - removed) <= max_files:
+                        break
+                    try:
+                        os.remove(file_path)
+                        total_size -= size
+                        removed += 1
+                    except Exception as e:
+                        logger.debug(
+                            f"Failed to remove cache file {os.path.basename(file_path)}: {e}"
+                        )
 
             for root, dirs, _ in os.walk(cache_dir, topdown=False):
                 for d in dirs:

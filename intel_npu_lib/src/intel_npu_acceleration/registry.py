@@ -174,6 +174,23 @@ class OpRegistry:
         """Return True if the module type can be offloaded to NPU."""
         return module_type in cls._modules
 
+    @classmethod
+    def is_node_supported(cls, node: Any, root_model: Any) -> bool:
+        """Return True if an FX graph node is supported by the registry."""
+        if node.op == "call_function":
+            return cls.is_function_supported(node.target)
+        if node.op == "call_method":
+            return cls.is_method_supported(node.target)
+        if node.op == "call_module":
+            target_sub = root_model
+            try:
+                for atom in str(node.target).split("."):
+                    target_sub = getattr(target_sub, atom)
+            except AttributeError:
+                return False
+            return cls.is_module_supported(type(target_sub))
+        return True
+
     # Backward-compat shims — return True/None as before
     @classmethod
     def get_function(cls, target: Any) -> bool | None:

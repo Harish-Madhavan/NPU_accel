@@ -26,6 +26,8 @@ class NPUTransformerConfig:
     norm_eps: float = 1e-5
     max_seq_len: int = 256
     rope_theta: float = 100000.0
+    head_dim: int | None = None
+    sliding_window: int | None = None
 
 
 class RMSNorm(nn.Module):
@@ -74,7 +76,7 @@ class FusedStatefulAttention(nn.Module):
         self.n_heads = args.n_heads
         self.n_kv_heads = args.n_kv_heads
         self.n_rep = self.n_heads // self.n_kv_heads
-        self.head_dim = args.dim // args.n_heads
+        self.head_dim = args.head_dim or args.dim // args.n_heads
 
         self.q_dim = args.n_heads * self.head_dim
         self.kv_dim = self.n_kv_heads * self.head_dim
@@ -192,10 +194,40 @@ class StatefulCausalLM(nn.Module):
             layer.attention.cache_v.reset()
 
     def load_huggingface_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
-        """Map and fuse weights from a standard HuggingFace Llama/SmolLM state dictionary."""
+        """Map Llama/Mistral-family Hugging Face weights into fused projections."""
+        required = ["model.embed_tokens.weight", "model.norm.weight"]
+        for i in range(self.config.n_layers):
+            required.extend(
+                [
+                    f"model.layers.{i}.self_attn.{name}_proj.weight"
+                    for name in ("q", "k", "v", "o")
+                ]
+            )
+            required.extend(
+                [
+                    f"model.layers.{i}.mlp.{name}_proj.weight"
+                    for name in ("gate", "up", "down")
+                ]
+            )
+            required.extend(
+                [
+                    f"model.layers.{i}.input_layernorm.weight",
+                    f"model.layers.{i}.post_attention_layernorm.weight",
+                ]
+            )
+        missing = [key for key in required if key not in state_dict]
+        if missing:
+            preview = ", ".join(missing[:8])
+            more = f" (and {len(missing) - 8} more)" if len(missing) > 8 else ""
+            raise ValueError(
+                "Checkpoint does not match the supported Llama/Mistral weight layout; "
+                f"missing: {preview}{more}"
+            )
+
+        embed_weight = state_dict["model.embed_tokens.weight"].float()
         new_sd = {
-            "embed_tokens.weight": state_dict["model.embed_tokens.weight"].float(),
-            "lm_head.weight": state_dict["lm_head.weight"].float(),
+            "embed_tokens.weight": embed_weight,
+            "lm_head.weight": state_dict.get("lm_head.weight", embed_weight).float(),
             "norm.weight": state_dict["model.norm.weight"].float(),
         }
         for i in range(self.config.n_layers):

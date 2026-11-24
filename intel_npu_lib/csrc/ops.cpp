@@ -31,9 +31,7 @@ static ov::element::Type torch_dtype_to_ov(const torch::Tensor& t) {
     };
     auto it = map.find(t.scalar_type());
     if (it != map.end()) return it->second;
-    std::cerr << "[Intel NPU] Unsupported torch dtype (" << t.scalar_type()
-              << "); falling back to f32." << std::endl;
-    return ov::element::f32;
+    TORCH_CHECK(false, "[Intel NPU] Unsupported torch dtype: ", t.scalar_type());
 }
 
 static torch::Dtype ov_dtype_to_torch(ov::element::Type ov_type) {
@@ -114,77 +112,6 @@ static std::shared_ptr<ov::Node> i64_scalar(int64_t v) {
 
 // --- Core Compilation & Execution Logic ---
 
-torch::Tensor execute_op(const std::string& key, std::shared_ptr<ov::Model> model,
-                         const std::vector<torch::Tensor>& inputs) {
-    try {
-        auto& backend = NPUBackend::getInstance();
-        // Fold the active compile configuration (performance hint + eager
-        // device) into the cache key so a hint change can't reuse a binary
-        // compiled under different settings.
-        const std::string full_key = key + "_" + backend.getCompileConfigKey();
-        backend.getOrCompileModel(full_key, model);
-        auto infer_request = backend.getOrCachedInferRequest(full_key);
-
-        // Ensure inputs are contiguous and kept alive for the duration of inference
-        std::vector<torch::Tensor> contiguous_inputs;
-        contiguous_inputs.reserve(inputs.size());
-        for (size_t i = 0; i < inputs.size(); ++i) {
-            contiguous_inputs.push_back(ensure_contiguous(inputs[i]));
-        }
-
-        // Map inputs (zero-copy wrapping of PyTorch tensor memory)
-        for (size_t i = 0; i < contiguous_inputs.size(); ++i) {
-            const auto& t = contiguous_inputs[i];
-            ov::element::Type ov_type = torch_dtype_to_ov(t);
-            ov::Shape shape(t.sizes().begin(), t.sizes().end());
-
-            ov::Tensor input_tensor(ov_type, shape, t.data_ptr());
-            infer_request.set_input_tensor(i, input_tensor);
-        }
-
-        // Pre-allocate output tensor to enable zero-copy if shape is static
-        auto out_port = infer_request.get_compiled_model().output(0);
-        auto partial_shape = out_port.get_partial_shape();
-
-        torch::Tensor result;
-        bool preallocated = false;
-        if (partial_shape.is_static()) {
-            auto output_shape = partial_shape.get_shape();
-            auto output_ov_type = out_port.get_element_type();
-            std::vector<int64_t> torch_shape(output_shape.begin(), output_shape.end());
-            torch::Dtype torch_out_dtype = ov_dtype_to_torch(output_ov_type);
-            result = torch::empty(torch_shape, torch::TensorOptions().dtype(torch_out_dtype));
-            ov::Tensor output_tensor(output_ov_type, output_shape, result.data_ptr());
-            infer_request.set_output_tensor(0, output_tensor);
-            preallocated = true;
-        }
-
-        infer_request.infer();
-
-        if (!preallocated) {
-            auto output_tensor = infer_request.get_output_tensor();
-            auto output_shape = output_tensor.get_shape();
-            auto output_ov_type = output_tensor.get_element_type();
-
-            std::vector<int64_t> torch_shape(output_shape.begin(), output_shape.end());
-            torch::Dtype torch_out_dtype = ov_dtype_to_torch(output_ov_type);
-
-            result = torch::empty(torch_shape, torch::TensorOptions().dtype(torch_out_dtype));
-
-            // Fallback: Copy back from OV output tensor to the torch result tensor.
-            std::memcpy(result.data_ptr(), output_tensor.data(), output_tensor.get_byte_size());
-        }
-
-        return result;
-
-    } catch (const std::exception& e) {
-        TORCH_CHECK(false,
-                    "[Intel NPU] Execution Failed for key '" + key + "': " + std::string(e.what()));
-    }
-    // Unreachable — TORCH_CHECK always throws; silences C4715.
-    return torch::Tensor();
-}
-
 std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
                                                    std::shared_ptr<ov::Model> model,
                                                    const std::vector<torch::Tensor>& inputs) {
@@ -222,7 +149,7 @@ std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
                 auto output_ov_type = out_port.get_element_type();
                 std::vector<int64_t> torch_shape(output_shape.begin(), output_shape.end());
                 torch::Dtype torch_out_dtype = ov_dtype_to_torch(output_ov_type);
-                results[i] = torch::empty(torch_shape, torch::TensorOptions().dtype(torch_out_dtype));
+                results[i] = torch::empty(torch_shape, torch::TensorOptions().dtype(torch_out_dtype).device(torch::kCPU));
                 ov::Tensor output_tensor(output_ov_type, output_shape, results[i].data_ptr());
                 infer_request.set_output_tensor(i, output_tensor);
                 preallocated[i] = true;
@@ -240,7 +167,9 @@ std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
                 std::vector<int64_t> torch_shape(output_shape.begin(), output_shape.end());
                 torch::Dtype torch_out_dtype = ov_dtype_to_torch(output_ov_type);
 
-                results[i] = torch::empty(torch_shape, torch::TensorOptions().dtype(torch_out_dtype));
+                results[i] = torch::empty(torch_shape, torch::TensorOptions().dtype(torch_out_dtype).device(torch::kCPU));
+                TORCH_CHECK(results[i].nbytes() == output_tensor.get_byte_size(),
+                            "[Intel NPU] OpenVINO output size does not match the allocated PyTorch tensor.");
                 std::memcpy(results[i].data_ptr(), output_tensor.data(), output_tensor.get_byte_size());
             }
         }
@@ -252,6 +181,13 @@ std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
                     "[Intel NPU] Multi-output execution failed for key '" + key + "': " + std::string(e.what()));
     }
     return {};
+}
+
+torch::Tensor execute_op(const std::string& key, std::shared_ptr<ov::Model> model,
+                         const std::vector<torch::Tensor>& inputs) {
+    auto results = execute_multi_output_op(key, std::move(model), inputs);
+    TORCH_CHECK(!results.empty(), "[Intel NPU] Execution produced no outputs for key '", key, "'");
+    return std::move(results[0]);
 }
 
 template <typename OpT>
@@ -1796,14 +1732,16 @@ torch::Tensor npu_max_pool2d_backward(torch::Tensor grad_output, torch::Tensor i
 // Hardware Optimizer Operators
 // ---------------------------------------------------------------------------
 
-std::vector<torch::Tensor> npu_adam_step(torch::Tensor param, torch::Tensor grad,
-                                         torch::Tensor exp_avg, torch::Tensor exp_avg_sq,
-                                         double lr, double beta1, double beta2, double eps,
-                                         double weight_decay, int64_t step) {
+static std::vector<torch::Tensor> npu_adam_step_impl(torch::Tensor param, torch::Tensor grad,
+                                                     torch::Tensor exp_avg, torch::Tensor exp_avg_sq,
+                                                     double lr, double beta1, double beta2, double eps,
+                                                     double weight_decay, int64_t step,
+                                                     bool decoupled_weight_decay) {
+    const std::string op_name = decoupled_weight_decay ? "adamw_step" : "adam_step";
     std::string extra = std::to_string(lr) + "_" + std::to_string(beta1) + "_" +
                         std::to_string(beta2) + "_" + std::to_string(eps) + "_" +
                         std::to_string(weight_decay) + "_" + std::to_string(step);
-    std::string key = get_key("adam_step", {param, grad, exp_avg, exp_avg_sq}, extra);
+    std::string key = get_key(op_name, {param, grad, exp_avg, exp_avg_sq}, extra);
 
     auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(param), get_ov_shape(param));
     auto arg_g = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad), get_ov_shape(grad));
@@ -1812,9 +1750,10 @@ std::vector<torch::Tensor> npu_adam_step(torch::Tensor param, torch::Tensor grad
 
     auto elem_type = arg_p->get_element_type();
 
-    // Effective grad with weight decay
+    // Coupled weight decay (Adam) folds weight_decay * param into effective_grad;
+    // decoupled weight decay (AdamW) keeps pure gradient and decays param directly below.
     std::shared_ptr<ov::Node> effective_grad = arg_g;
-    if (weight_decay != 0.0) {
+    if (!decoupled_weight_decay && weight_decay != 0.0) {
         auto wd_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(weight_decay)});
         effective_grad = std::make_shared<ov::opset1::Add>(arg_g, std::make_shared<ov::opset1::Multiply>(wd_c, arg_p));
     }
@@ -1853,7 +1792,14 @@ std::vector<torch::Tensor> npu_adam_step(torch::Tensor param, torch::Tensor grad
 
     auto lr_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(lr)});
     auto update = std::make_shared<ov::opset1::Multiply>(lr_c, step_val);
-    auto new_p = std::make_shared<ov::opset1::Subtract>(arg_p, update);
+
+    std::shared_ptr<ov::Node> base_p = arg_p;
+    if (decoupled_weight_decay && weight_decay != 0.0) {
+        float factor = static_cast<float>(1.0 - lr * weight_decay);
+        auto factor_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {factor});
+        base_p = std::make_shared<ov::opset1::Multiply>(arg_p, factor_c);
+    }
+    auto new_p = std::make_shared<ov::opset1::Subtract>(base_p, update);
 
     auto model = std::make_shared<ov::Model>(
         ov::OutputVector{new_p, new_m, new_v},
@@ -1864,72 +1810,18 @@ std::vector<torch::Tensor> npu_adam_step(torch::Tensor param, torch::Tensor grad
     return execute_multi_output_op(key, model, {param, grad, exp_avg, exp_avg_sq});
 }
 
+std::vector<torch::Tensor> npu_adam_step(torch::Tensor param, torch::Tensor grad,
+                                         torch::Tensor exp_avg, torch::Tensor exp_avg_sq,
+                                         double lr, double beta1, double beta2, double eps,
+                                         double weight_decay, int64_t step) {
+    return npu_adam_step_impl(param, grad, exp_avg, exp_avg_sq, lr, beta1, beta2, eps, weight_decay, step, false);
+}
+
 std::vector<torch::Tensor> npu_adamw_step(torch::Tensor param, torch::Tensor grad,
                                           torch::Tensor exp_avg, torch::Tensor exp_avg_sq,
                                           double lr, double beta1, double beta2, double eps,
                                           double weight_decay, int64_t step) {
-    std::string extra = std::to_string(lr) + "_" + std::to_string(beta1) + "_" +
-                        std::to_string(beta2) + "_" + std::to_string(eps) + "_" +
-                        std::to_string(weight_decay) + "_" + std::to_string(step);
-    std::string key = get_key("adamw_step", {param, grad, exp_avg, exp_avg_sq}, extra);
-
-    auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(param), get_ov_shape(param));
-    auto arg_g = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad), get_ov_shape(grad));
-    auto arg_m = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(exp_avg), get_ov_shape(exp_avg));
-    auto arg_v = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(exp_avg_sq), get_ov_shape(exp_avg_sq));
-
-    auto elem_type = arg_p->get_element_type();
-
-    // AdamW: pure gradient (weight decay is decoupled and applied directly to param)
-    // m_t = beta1 * m_{t-1} + (1 - beta1) * g
-    auto b1_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(beta1)});
-    auto b1_inv = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(1.0 - beta1)});
-    auto new_m = std::make_shared<ov::opset1::Add>(
-        std::make_shared<ov::opset1::Multiply>(b1_c, arg_m),
-        std::make_shared<ov::opset1::Multiply>(b1_inv, arg_g)
-    );
-
-    // v_t = beta2 * v_{t-1} + (1 - beta2) * g^2
-    auto b2_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(beta2)});
-    auto b2_inv = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(1.0 - beta2)});
-    auto g_sq = std::make_shared<ov::opset1::Multiply>(arg_g, arg_g);
-    auto new_v = std::make_shared<ov::opset1::Add>(
-        std::make_shared<ov::opset1::Multiply>(b2_c, arg_v),
-        std::make_shared<ov::opset1::Multiply>(b2_inv, g_sq)
-    );
-
-    // Bias corrections
-    float bias_correction1 = static_cast<float>(1.0 - std::pow(beta1, step));
-    float bias_correction2 = static_cast<float>(1.0 - std::pow(beta2, step));
-    auto bc1_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {bias_correction1});
-    auto bc2_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {bias_correction2});
-
-    auto m_hat = std::make_shared<ov::opset1::Divide>(new_m, bc1_c);
-    auto v_hat = std::make_shared<ov::opset1::Divide>(new_v, bc2_c);
-
-    auto eps_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(eps)});
-    auto sqrt_v = std::make_shared<ov::opset1::Sqrt>(v_hat);
-    auto denom = std::make_shared<ov::opset1::Add>(sqrt_v, eps_c);
-    auto step_val = std::make_shared<ov::opset1::Divide>(m_hat, denom);
-
-    auto lr_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(lr)});
-    auto update = std::make_shared<ov::opset1::Multiply>(lr_c, step_val);
-
-    // Decoupled weight decay: p_t = p_{t-1} * (1 - lr * weight_decay) - update
-    std::shared_ptr<ov::Node> p_decayed = arg_p;
-    if (weight_decay != 0.0) {
-        float factor = static_cast<float>(1.0 - lr * weight_decay);
-        auto factor_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {factor});
-        p_decayed = std::make_shared<ov::opset1::Multiply>(arg_p, factor_c);
-    }
-    auto new_p = std::make_shared<ov::opset1::Subtract>(p_decayed, update);
-
-    auto model = std::make_shared<ov::Model>(
-        ov::OutputVector{new_p, new_m, new_v},
-        ov::ParameterVector{arg_p, arg_g, arg_m, arg_v}
-    );
-
-    return execute_multi_output_op(key, model, {param, grad, exp_avg, exp_avg_sq});
+    return npu_adam_step_impl(param, grad, exp_avg, exp_avg_sq, lr, beta1, beta2, eps, weight_decay, step, true);
 }
 
 

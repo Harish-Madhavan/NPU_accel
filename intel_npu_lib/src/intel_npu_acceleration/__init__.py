@@ -7,12 +7,9 @@ import logging
 import sys
 
 # --- Package Version (single-source: prefer installed distribution metadata) ---
-try:
-    from importlib.metadata import version as _pkg_version
+from .utils import get_package_version as _get_package_version
 
-    __version__ = _pkg_version("intel_npu_acceleration")
-except Exception:
-    __version__ = "0.2.0"
+__version__ = _get_package_version()
 
 # --- Logging Setup ---
 # Respects NPU_LOG_LEVEL env var and never overrides an explicit app config.

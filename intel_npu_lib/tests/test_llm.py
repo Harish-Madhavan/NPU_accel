@@ -19,6 +19,7 @@ from intel_npu_acceleration.llm import (
     StatefulCausalLM,
     StatefulTransformerBlock,
 )
+from intel_npu_acceleration.llm.engine import _sample_token, _validate_hf_config
 from intel_npu_acceleration.llm.model import (
     apply_rotary_emb,
     precompute_freqs_cis,
@@ -38,6 +39,10 @@ class DummyTokenizer:
     def decode(self, token_ids: list[int]) -> str:
         return f" tok_{token_ids[0]}"
 
+    def apply_chat_template(self, messages, **kwargs):
+        assert kwargs["add_generation_prompt"] is True
+        return torch.tensor([[11, 22]], dtype=torch.long)
+
 
 def test_npu_transformer_config():
     """Verify default and custom configuration properties."""
@@ -54,6 +59,44 @@ def test_npu_transformer_config():
     assert custom.n_layers == 2
     assert custom.n_heads == 4
     assert custom.n_kv_heads == 2
+
+
+@pytest.mark.parametrize("model_type", ["llama", "mistral"])
+def test_supported_huggingface_architecture_validation(model_type):
+    class Config:
+        pass
+
+    config = Config()
+    config.model_type = model_type
+    config.hidden_act = "silu"
+    config.attention_bias = False
+    config.mlp_bias = False
+    config.num_attention_heads = 8
+    config.num_key_value_heads = 2
+    config.hidden_size = 512
+    _validate_hf_config(config)
+
+
+def test_huggingface_architecture_rejects_unsupported_biases():
+    class Config:
+        model_type = "llama"
+        hidden_act = "silu"
+        attention_bias = True
+        mlp_bias = False
+        num_attention_heads = 8
+        num_key_value_heads = 2
+        hidden_size = 512
+
+    with pytest.raises(ValueError, match="projection biases"):
+        _validate_hf_config(Config())
+
+
+def test_sample_token_reuses_seen_ids_and_restores_logits():
+    logits = torch.tensor([[2.0, 4.0, -3.0]])
+    original = logits.clone()
+    chosen = _sample_token(logits, temperature=0.0, repetition_penalty=2.0, seen_token_ids=torch.tensor([1]))
+    assert chosen == 0
+    assert torch.equal(logits, original)
 
 
 def test_rmsnorm():
@@ -229,6 +272,12 @@ def test_load_huggingface_state_dict():
     ], dim=0)
     assert torch.equal(model.layers[0].mlp.gate_up_proj.weight, expected_gate_up)
 
+    tied_model = StatefulCausalLM(cfg)
+    tied_sd = dict(hf_sd)
+    tied_sd.pop("lm_head.weight")
+    tied_model.load_huggingface_state_dict(tied_sd)
+    assert torch.equal(tied_model.lm_head.weight, tied_model.embed_tokens.weight)
+
 
 class MockNPUModule(nn.Module):
     """Mock NPUGraphModule for fast unit-testing NPUCausalLM generate loop."""
@@ -282,3 +331,30 @@ def test_npu_causal_lm_generate():
     assert "avg_decode_ms" in metrics
     assert "throughput_tok_s" in metrics
     assert metrics["tokens_generated"] == 3
+
+
+def test_npu_causal_lm_accepts_chat_messages_and_sliding_window():
+    cfg = NPUTransformerConfig(
+        dim=64,
+        n_layers=1,
+        n_heads=4,
+        n_kv_heads=2,
+        vocab_size=100,
+        hidden_dim=128,
+        max_seq_len=8,
+        sliding_window=2,
+    )
+    engine = NPUCausalLM(
+        npu_model=MockNPUModule(vocab_size=100),  # type: ignore
+        raw_model=None,
+        tokenizer=DummyTokenizer(),
+        config=cfg,
+    )
+    assert engine._tokenize_prompt([{"role": "user", "content": "hi"}]) == [11, 22]
+    mask = torch.full((1, 1, 1, 8), float("-inf"))
+    engine._mark_visible_position(mask, 0)
+    engine._mark_visible_position(mask, 1)
+    engine._mark_visible_position(mask, 2)
+    assert torch.isneginf(mask[0, 0, 0, 0])
+    assert mask[0, 0, 0, 1] == 0
+    assert mask[0, 0, 0, 2] == 0

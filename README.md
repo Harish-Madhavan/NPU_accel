@@ -241,6 +241,17 @@ output = model.generate("The capital of France is", max_new_tokens=40, temperatu
 print(output)
 ```
 
+The direct stateful loader also supports Hugging Face Llama and Mistral checkpoints with SiLU/SwiGLU MLPs, standard RoPE, and bias-free projections. Mistral sliding-window attention and tied input/output embeddings are handled. Other model families can use the general PyTorch compiler path (`torch.compile(model, backend="npu")`) when their operators are supported; incompatible causal-LM features are rejected with a configuration error instead of failing partway through weight loading.
+
+For tokenizers with a chat template, pass role/content messages directly:
+
+```python
+reply = model.generate(
+    [{"role": "user", "content": "Summarize how an NPU helps inference."}],
+    max_new_tokens=40,
+)
+```
+
 Or run the bundled example directly:
 
 ```powershell

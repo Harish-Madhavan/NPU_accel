@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 import torch
 
@@ -9,6 +11,20 @@ from intel_npu_acceleration.frontend import (
 
 
 class TestAsyncAndHybrid:
+    def test_async_submission_rejects_reusing_busy_stream(self):
+        module = NPUGraphModule.__new__(NPUGraphModule)
+        torch.nn.Module.__init__(module)
+        module.num_streams = 1
+        module.request_idx = 0
+        module.infer_requests = [object()]
+        module._lock = threading.Lock()
+        module._request_condition = threading.Condition(module._lock)
+        module._request_locks = [threading.Lock()]
+        module._request_busy = [True]
+
+        with pytest.raises(RuntimeError, match="All NPU inference streams are busy"):
+            module.infer_async(torch.ones(1))
+
     def test_asynchronous_pipeline_latency(self):
         """
         Verify that start_async() / infer_async() and wait_async() work correctly,

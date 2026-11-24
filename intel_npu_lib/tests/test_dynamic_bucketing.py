@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 
 from intel_npu_acceleration import compile
+from intel_npu_acceleration.frontend.graph_module import NPUDynamicGraphModule
 
 
 class SimpleMLP(nn.Module):
@@ -25,6 +26,25 @@ class HybridUnsupportedMLP(nn.Module):
 
 
 class TestDynamicBucketing:
+    def test_negative_dynamic_dimension(self):
+        wrapper = NPUDynamicGraphModule.__new__(NPUDynamicGraphModule)
+        nn.Module.__init__(wrapper)
+        wrapper.dynamic_dim = -1
+
+        inputs = (torch.randn(2, 7),)
+        assert wrapper._get_seq_len(inputs) == 7
+        padded = wrapper._pad_inputs(inputs, seq_len=7, bucket=8)
+        assert padded[0].shape == (2, 8)
+        sliced = wrapper._slice_outputs(padded[0], seq_len=7, bucket=8)
+        assert sliced.shape == (2, 7)
+
+    def test_invalid_dynamic_dimension_is_reported(self):
+        wrapper = NPUDynamicGraphModule.__new__(NPUDynamicGraphModule)
+        nn.Module.__init__(wrapper)
+        wrapper.dynamic_dim = 3
+        with pytest.raises(ValueError, match="out of range"):
+            wrapper._get_seq_len((torch.randn(2, 7),))
+
     def test_sync_bucketing(self):
         model = SimpleMLP()
         model.eval()

@@ -15,9 +15,11 @@ import hashlib
 import io
 import logging
 import os
+import platform
 import re
 import threading
 import warnings
+import weakref
 from collections import OrderedDict
 from collections.abc import Iterator
 from typing import Any
@@ -75,10 +77,11 @@ class NPUTracer(torch.fx.Tracer):
 
 
 # --- Global Cache for Compiled Graphs ---
-_OV_CORE = None
 _GRAPH_CACHE: OrderedDict = OrderedDict()
 _MAX_GRAPH_CACHE_SIZE: int = npu_config.max_graph_cache_size
 _GRAPH_CACHE_LOCK = threading.Lock()
+_MODEL_FINGERPRINT_CACHE: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_MODEL_FINGERPRINT_LOCK = threading.Lock()
 
 
 def clear_graph_cache():
@@ -223,6 +226,50 @@ def _detect_precision(model: torch.nn.Module, example_input: Any) -> str:
         except Exception:
             pass
     return "auto"
+
+
+def _model_state_fingerprint(model: torch.nn.Module) -> str:
+    """Hash parameters and buffers so equal FX structure cannot alias weights."""
+    try:
+        state = model.state_dict()
+    except Exception:
+        return "state-unavailable"
+    try:
+        signature = tuple(
+            (name, value.data_ptr(), value._version, tuple(value.shape), str(value.dtype))
+            for name, value in state.items()
+            if isinstance(value, torch.Tensor)
+        )
+    except (RuntimeError, TypeError):
+        signature = None
+    if signature is not None:
+        with _MODEL_FINGERPRINT_LOCK:
+            cached = _MODEL_FINGERPRINT_CACHE.get(model)
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+
+    digest = hashlib.sha256()
+    for name, value in state.items():
+        if not isinstance(value, torch.Tensor):
+            continue
+        tensor = value.detach().cpu().contiguous()
+        digest.update(name.encode())
+        digest.update(str(tensor.dtype).encode())
+        digest.update(repr(tuple(tensor.shape)).encode())
+        try:
+            raw = tensor.int_repr() if tensor.is_quantized else tensor.view(torch.uint8)
+            digest.update(raw.numpy().tobytes())
+            if tensor.is_quantized:
+                digest.update(str(tensor.qscheme()).encode())
+                digest.update(repr(tensor.q_scale() if tensor.qscheme() in (torch.per_tensor_affine, torch.per_tensor_symmetric) else tensor.q_per_channel_scales().tolist()).encode())
+                digest.update(repr(tensor.q_zero_point() if tensor.qscheme() in (torch.per_tensor_affine, torch.per_tensor_symmetric) else tensor.q_per_channel_zero_points().tolist()).encode())
+        except (RuntimeError, TypeError):
+            digest.update(repr(tensor).encode())
+    fingerprint = digest.hexdigest()
+    if signature is not None:
+        with _MODEL_FINGERPRINT_LOCK:
+            _MODEL_FINGERPRINT_CACHE[model] = (signature, fingerprint)
+    return fingerprint
 
 
 def _trace_and_convert_to_ov(
@@ -574,20 +621,8 @@ def compile_to_npu(
         for node in traced.graph.nodes:
             if node.op in ["placeholder", "output", "get_attr"]:
                 continue
-            if node.op == "call_function" and not OpRegistry.is_function_supported(node.target):
-                unsupported_nodes.append(f"{node.name} (call_function: {node.target})")
-            elif node.op == "call_method" and not OpRegistry.is_method_supported(node.target):
-                unsupported_nodes.append(f"{node.name} (call_method: {node.target})")
-            elif node.op == "call_module":
-                try:
-                    submod = model
-                    for atom in node.target.split("."):
-                        submod = getattr(submod, atom)
-                except AttributeError:
-                    unsupported_nodes.append(f"{node.name} (call_module: {node.target})")
-                    continue
-                if not OpRegistry.is_module_supported(type(submod)):
-                    unsupported_nodes.append(f"{node.name} (call_module: {type(submod)})")
+            if not OpRegistry.is_node_supported(node, model):
+                unsupported_nodes.append(f"{node.name} ({node.op}: {node.target})")
 
         if len(unsupported_nodes) > 0:
             if strict:
@@ -620,10 +655,13 @@ def compile_to_npu(
             else:
                 input_meta.append(type(t).__name__)
         key_raw = (
-            f"{graph_str}_{input_meta}_{preprocess_config}_{stateful}_"
-            f"{performance_hint}_{num_streams}_{precision}_{clone_outputs}"
+            f"graph-cache-v2_{graph_str}_{input_meta}_{preprocess_config}_{stateful}_"
+            f"{performance_hint}_{num_streams}_{precision}_{clone_outputs}_"
+            f"weights={_model_state_fingerprint(model)}_"
+            f"torch={torch.__version__}_openvino={ov.__version__}_"
+            f"platform={platform.platform()}"
         )
-        key = hashlib.md5(key_raw.encode(), usedforsecurity=False).hexdigest()
+        key = hashlib.sha256(key_raw.encode()).hexdigest()
         logger.debug(f"Generated Graph cache key: {key}")
 
         # Check Cache (thread-safe)

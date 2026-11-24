@@ -9,8 +9,10 @@ from __future__ import annotations
 import io
 import logging
 import os
+import tempfile
 from typing import TYPE_CHECKING, Any
 
+from ..cache import _process_cache_lock
 from .graph_module import NPUGraphModule
 
 if TYPE_CHECKING:
@@ -92,8 +94,20 @@ def export_compiled_model(npu_model: Any, output_blob_path: str) -> str:
 
     buf = io.BytesIO()
     npu_model.compiled_model.export_model(buf)
-    with open(output_blob_path, "wb") as f:
-        f.write(buf.getvalue())
+    with _process_cache_lock(parent_dir):
+        fd, temporary_path = tempfile.mkstemp(prefix=".npu-write-", suffix=".tmp", dir=parent_dir)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(buf.getvalue())
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary_path, output_blob_path)
+        except Exception:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+            raise
     logger.info(f"Successfully exported compiled NPU hardware blob to '{output_blob_path}'")
     return os.path.abspath(output_blob_path)
 
@@ -148,8 +162,10 @@ def import_compiled_model(
         if num_streams > 1:
             load_config["NUM_STREAMS"] = str(num_streams)
 
-    with open(blob_path, "rb") as f:
-        data = io.BytesIO(f.read())
+    cache_dir = os.path.dirname(os.path.abspath(blob_path))
+    with _process_cache_lock(cache_dir):
+        with open(blob_path, "rb") as f:
+            data = io.BytesIO(f.read())
         try:
             compiled = (
                 core.import_model(data, target_device, config=load_config)

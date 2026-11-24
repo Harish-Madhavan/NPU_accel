@@ -155,10 +155,12 @@ class NPUGraphModule(torch.nn.Module):
         self.infer_requests = [self.compiled_model.create_infer_request() for _ in range(num_streams)]
         self.request_idx = 0
         self._lock = threading.Lock()
+        self._request_condition = threading.Condition(self._lock)
         # Per-request locks: the global lock only protects round-robin index
         # assignment; each InferRequest has its own lock so multi-stream
         # forwards run truly in parallel instead of serializing on one lock.
         self._request_locks = [threading.Lock() for _ in range(num_streams)]
+        self._request_busy = [False for _ in range(num_streams)]
         self._active_inputs: list[tuple[list[Any], list[torch.Tensor | None] | None] | None] = [
             None for _ in range(num_streams)
         ]
@@ -334,14 +336,26 @@ class NPUGraphModule(torch.nn.Module):
             np_view = np.ascontiguousarray(np_view)
         return np_view, np_view
 
-    def _next_request(self) -> tuple[int, Any]:
-        if self.num_streams == 1:
-            return 0, self.infer_requests[0]
-        with self._lock:
-            idx = self.request_idx
-            req = self.infer_requests[idx]
-            self.request_idx = (self.request_idx + 1) % self.num_streams
-            return idx, req
+    def _reserve_request(self, wait: bool) -> tuple[int, Any]:
+        with self._request_condition:
+            while True:
+                for offset in range(self.num_streams):
+                    idx = (self.request_idx + offset) % self.num_streams
+                    if not self._request_busy[idx]:
+                        self._request_busy[idx] = True
+                        self.request_idx = (idx + 1) % self.num_streams
+                        return idx, self.infer_requests[idx]
+                if not wait:
+                    raise RuntimeError(
+                        "All NPU inference streams are busy; wait for an outstanding "
+                        "async handle before submitting another inference."
+                    )
+                self._request_condition.wait()
+
+    def _release_request(self, idx: int) -> None:
+        with self._request_condition:
+            self._request_busy[idx] = False
+            self._request_condition.notify()
 
     def _bind_inputs(
         self,
@@ -431,6 +445,29 @@ class NPUGraphModule(torch.nn.Module):
                 leased.append(None)
         return leased
 
+    def _extract_unleased_output(
+        self,
+        j: int,
+        infer_request: Any,
+        output_torch_views: list[torch.Tensor | None] | None,
+        output_tensors: list[Any],
+        clone_outputs: bool,
+    ) -> torch.Tensor:
+        if (
+            self.output_info[j][0]
+            and output_torch_views is not None
+            and j < len(output_torch_views)
+            and output_torch_views[j] is not None
+        ):
+            t = output_torch_views[j]
+        elif self.output_info[j][0] and j < len(output_tensors):
+            t = torch.from_numpy(output_tensors[j].data)
+        else:
+            t = torch.from_numpy(infer_request.get_output_tensor(j).data)
+        if j < len(self.output_is_bool) and self.output_is_bool[j]:
+            t = t.to(torch.bool)
+        return t.clone() if clone_outputs else t
+
     def _collect_outputs(
         self, infer_request: Any, leased_bufs: list[torch.Tensor | None] | None,
         request_idx: int = 0,
@@ -440,89 +477,66 @@ class NPUGraphModule(torch.nn.Module):
         output_info = self.output_info
         output_torch_views = self.output_torch_views[request_idx] if request_idx < len(self.output_torch_views) else None
         output_tensors = self.output_tensors[request_idx] if request_idx < len(self.output_tensors) else []
-        from_numpy = torch.from_numpy
 
-        if leased_bufs is not None:
-            if self.num_outputs == 1 and not self.output_is_bool[0]:
+        # Single-output fast paths
+        if self.num_outputs == 1 and not self.output_is_bool[0]:
+            if leased_bufs is not None and leased_bufs[0] is not None:
                 buf = leased_bufs[0]
-                if buf is not None:
-                    pool = output_pools[0]
-                    assert pool is not None
-                    if clone_outputs:
-                        out = buf.clone()
-                        pool.release(id(buf), buf)
-                        return [out]
-                    else:
-                        view = buf.detach()
-                        weakref.finalize(view, pool.release, id(buf), buf)
-                        return [view]
+                pool = output_pools[0]
+                assert pool is not None
+                if clone_outputs:
+                    out = buf.clone()
+                    pool.release(id(buf), buf)
+                    return [out]
+                view = buf.detach()
+                weakref.finalize(view, pool.release, id(buf), buf)
+                return [view]
+            if leased_bufs is None and output_info[0][0] and output_torch_views is not None and output_torch_views[0] is not None:
+                t = output_torch_views[0]
+                return [t.clone() if clone_outputs else t]
 
-            outputs: list[torch.Tensor] = []
-            for j, buf in enumerate(leased_bufs):
-                if buf is not None:
-                    pool = output_pools[j]
-                    assert pool is not None
-                    if clone_outputs:
-                        outputs.append(buf.clone())
-                        pool.release(id(buf), buf)
-                    else:
-                        view = buf.detach()
-                        weakref.finalize(view, pool.release, id(buf), buf)
-                        outputs.append(view)
-                elif output_info[j][0] and output_torch_views is not None and j < len(output_torch_views) and output_torch_views[j] is not None:
-                    t = output_torch_views[j]
-                    if j < len(self.output_is_bool) and self.output_is_bool[j]:
-                        t = t.to(torch.bool)
-                    outputs.append(t.clone() if clone_outputs else t)
-                elif output_info[j][0] and j < len(output_tensors):
-                    t = from_numpy(output_tensors[j].data)
-                    if j < len(self.output_is_bool) and self.output_is_bool[j]:
-                        t = t.to(torch.bool)
-                    outputs.append(t.clone() if clone_outputs else t)
+        outputs: list[torch.Tensor] = []
+        for j in range(self.num_outputs):
+            buf = leased_bufs[j] if leased_bufs is not None else None
+            if buf is not None:
+                pool = output_pools[j]
+                assert pool is not None
+                if clone_outputs:
+                    outputs.append(buf.clone())
+                    pool.release(id(buf), buf)
                 else:
-                    out = infer_request.get_output_tensor(j)
-                    t = from_numpy(out.data)
-                    if j < len(self.output_is_bool) and self.output_is_bool[j]:
-                        t = t.to(torch.bool)
-                    outputs.append(t.clone() if clone_outputs else t)
-            return outputs
-        else:
-            if self.num_outputs == 1 and not self.output_is_bool[0]:
-                if output_info[0][0] and output_torch_views is not None and output_torch_views[0] is not None:
-                    t = output_torch_views[0]
-                    return [t.clone() if clone_outputs else t]
-            outputs = []
-            for j in range(self.num_outputs):
-                if output_info[j][0] and output_torch_views is not None and j < len(output_torch_views) and output_torch_views[j] is not None:
-                    t = output_torch_views[j]
-                    if j < len(self.output_is_bool) and self.output_is_bool[j]:
-                        t = t.to(torch.bool)
-                    outputs.append(t.clone() if clone_outputs else t)
-                elif output_info[j][0] and j < len(output_tensors):
-                    t = from_numpy(output_tensors[j].data)
-                    if j < len(self.output_is_bool) and self.output_is_bool[j]:
-                        t = t.to(torch.bool)
-                    outputs.append(t.clone() if clone_outputs else t)
-                else:
-                    out = infer_request.get_output_tensor(j)
-                    t = from_numpy(out.data)
-                    if j < len(self.output_is_bool) and self.output_is_bool[j]:
-                        t = t.to(torch.bool)
-                    outputs.append(t.clone() if clone_outputs else t)
-            return outputs
+                    view = buf.detach()
+                    weakref.finalize(view, pool.release, id(buf), buf)
+                    outputs.append(view)
+            else:
+                outputs.append(
+                    self._extract_unleased_output(j, infer_request, output_torch_views, output_tensors, clone_outputs)
+                )
+        return outputs
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
     def forward(self, *args: Any) -> Any:
-        idx, req = self._next_request()
+        idx, req = self._reserve_request(wait=True)
         with self._request_locks[idx]:
-            self._bind_inputs(req, idx, args)
-            leased = self._lease_outputs(req, idx)
-            req.infer()
-            outputs = self._collect_outputs(req, leased, idx)
-            return outputs[0] if len(outputs) == 1 else tuple(outputs)
+            leased = None
+            try:
+                self._bind_inputs(req, idx, args)
+                leased = self._lease_outputs(req, idx)
+                req.infer()
+                outputs = self._collect_outputs(req, leased, idx)
+                return outputs[0] if len(outputs) == 1 else tuple(outputs)
+            except Exception:
+                if leased is not None:
+                    for j, buf in enumerate(leased):
+                        pool = self.output_pools[j]
+                        if buf is not None and pool is not None:
+                            pool.release(id(buf), buf)
+                raise
+            finally:
+                self._release_request(idx)
 
     def infer_direct(self, *args: Any) -> Any:
         """Fast-path direct execution for high-frequency loops (e.g. SLM decoding).
@@ -556,24 +570,49 @@ class NPUGraphModule(torch.nn.Module):
 
     def infer_async(self, *args: Any) -> int:
         """Start an asynchronous inference request. Returns request index handle."""
-        idx, req = self._next_request()
+        idx, req = self._reserve_request(wait=False)
         with self._request_locks[idx]:
             keep_alive: list[Any] = []
-            self._bind_inputs(req, idx, args, keep_alive_out=keep_alive)
-            leased = self._lease_outputs(req, idx)
-            self._active_inputs[idx] = (keep_alive, leased)
-            req.start_async()
+            leased = None
+            try:
+                self._bind_inputs(req, idx, args, keep_alive_out=keep_alive)
+                leased = self._lease_outputs(req, idx)
+                self._active_inputs[idx] = (keep_alive, leased)
+                req.start_async()
+            except Exception:
+                self._active_inputs[idx] = None
+                if leased is not None:
+                    for j, buf in enumerate(leased):
+                        pool = self.output_pools[j]
+                        if buf is not None and pool is not None:
+                            pool.release(id(buf), buf)
+                self._release_request(idx)
+                raise
             return idx
 
     def wait_async(self, handle: int) -> Any:
+        if not 0 <= handle < self.num_streams:
+            raise ValueError(f"Invalid async inference handle: {handle}")
         req = self.infer_requests[handle]
         with self._request_locks[handle]:
-            req.wait()
+            if not self._request_busy[handle]:
+                raise RuntimeError(f"Async inference handle {handle} is not active.")
             active = self._active_inputs[handle]
             leased = active[1] if active is not None else None
-            self._active_inputs[handle] = None
-            outputs = self._collect_outputs(req, leased, handle)
-            return outputs[0] if len(outputs) == 1 else tuple(outputs)
+            try:
+                req.wait()
+                outputs = self._collect_outputs(req, leased, handle)
+                return outputs[0] if len(outputs) == 1 else tuple(outputs)
+            except Exception:
+                if leased is not None:
+                    for j, buf in enumerate(leased):
+                        pool = self.output_pools[j]
+                        if buf is not None and pool is not None:
+                            pool.release(id(buf), buf)
+                raise
+            finally:
+                self._active_inputs[handle] = None
+                self._release_request(handle)
 
     def submit(self, *args: Any) -> NPUAsyncFuture:
         return NPUAsyncFuture(self, self.infer_async(*args))
@@ -636,7 +675,10 @@ class NPUDynamicGraphModule(torch.nn.Module):
         self.clone_outputs = clone_outputs
         self.preprocess_config = preprocess_config
         self.bucket_sizes = sorted(bucket_sizes) if bucket_sizes is not None else list(npu_config.default_bucket_sizes)
+        if not self.bucket_sizes or any(size <= 0 for size in self.bucket_sizes):
+            raise ValueError("bucket_sizes must contain positive sequence lengths")
         self._compiled_buckets: dict[int, NPUGraphModule] = {}
+        self._bucket_lock = threading.RLock()
         args = (example_input,) if isinstance(example_input, torch.Tensor) else tuple(example_input)
         seq_len = self._get_seq_len(args)
         from .compiler import compile_to_npu
@@ -677,8 +719,16 @@ class NPUDynamicGraphModule(torch.nn.Module):
 
     def _get_seq_len(self, args: tuple[Any, ...]) -> int | None:
         for arg in args:
-            if isinstance(arg, torch.Tensor) and arg.dim() > abs(self.dynamic_dim):
-                return int(arg.shape[self.dynamic_dim])
+            if isinstance(arg, torch.Tensor):
+                dim = self.dynamic_dim
+                if dim < 0:
+                    dim += arg.dim()
+                if not 0 <= dim < arg.dim():
+                    raise ValueError(
+                        f"dynamic_dim={self.dynamic_dim} is out of range for an input "
+                        f"with {arg.dim()} dimensions"
+                    )
+                return int(arg.shape[dim])
         return None
 
     def _find_bucket(self, seq_len: int) -> int:
@@ -695,15 +745,18 @@ class NPUDynamicGraphModule(torch.nn.Module):
             return args
         padded: list[Any] = []
         for arg in args:
+            dim = self.dynamic_dim
+            if isinstance(arg, torch.Tensor) and dim < 0:
+                dim += arg.dim()
             if (
                 isinstance(arg, torch.Tensor)
-                and arg.dim() > abs(self.dynamic_dim)
-                and arg.shape[self.dynamic_dim] == seq_len
+                and 0 <= dim < arg.dim()
+                and arg.shape[dim] == seq_len
             ):
                 pad_shape = list(arg.shape)
-                pad_shape[self.dynamic_dim] = bucket - seq_len
+                pad_shape[dim] = bucket - seq_len
                 pad_tensor = torch.zeros(pad_shape, dtype=arg.dtype, device=arg.device)
-                padded.append(torch.cat([arg, pad_tensor], dim=self.dynamic_dim))
+                padded.append(torch.cat([arg, pad_tensor], dim=dim))
             else:
                 padded.append(arg)
         return tuple(padded)
@@ -713,13 +766,16 @@ class NPUDynamicGraphModule(torch.nn.Module):
             return outputs
 
         def _slice(t: Any) -> Any:
+            dim = self.dynamic_dim
+            if isinstance(t, torch.Tensor) and dim < 0:
+                dim += t.dim()
             if (
                 isinstance(t, torch.Tensor)
-                and t.dim() > abs(self.dynamic_dim)
-                and t.shape[self.dynamic_dim] == bucket
+                and 0 <= dim < t.dim()
+                and t.shape[dim] == bucket
             ):
                 slices = [slice(None)] * t.dim()
-                slices[self.dynamic_dim] = slice(0, seq_len)
+                slices[dim] = slice(0, seq_len)
                 return t[tuple(slices)]
             return t
 
@@ -729,21 +785,22 @@ class NPUDynamicGraphModule(torch.nn.Module):
 
     def _get_or_compile_bucket(self, seq_len: int, args_tuple: tuple[Any, ...]) -> tuple[int, NPUGraphModule]:
         bucket = self._find_bucket(seq_len)
-        if bucket not in self._compiled_buckets:
-            padded = self._pad_inputs(args_tuple, seq_len, bucket)
-            from .compiler import compile_to_npu
+        with self._bucket_lock:
+            if bucket not in self._compiled_buckets:
+                padded = self._pad_inputs(args_tuple, seq_len, bucket)
+                from .compiler import compile_to_npu
 
-            self._compiled_buckets[bucket] = compile_to_npu(
-                self.model,
-                padded,
-                self.performance_hint,
-                self.num_streams,
-                self.strict,
-                dynamic_buckets=False,
-                clone_outputs=self.clone_outputs,
-                preprocess_config=self.preprocess_config,
-            )
-        return bucket, self._compiled_buckets[bucket]
+                self._compiled_buckets[bucket] = compile_to_npu(
+                    self.model,
+                    padded,
+                    self.performance_hint,
+                    self.num_streams,
+                    self.strict,
+                    dynamic_buckets=False,
+                    clone_outputs=self.clone_outputs,
+                    preprocess_config=self.preprocess_config,
+                )
+            return bucket, self._compiled_buckets[bucket]
 
     def forward(self, *args: Any) -> Any:
         args_tuple = tuple(args)

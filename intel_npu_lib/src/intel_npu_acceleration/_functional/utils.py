@@ -5,12 +5,9 @@ from typing import Any
 import torch
 import torch.fx
 
-logger = logging.getLogger(__name__)
+from intel_npu_acceleration.utils import is_torch_compiling
 
-# Cache the torch.compiler.is_compiling callable once at import so every
-# eager op doesn't pay hasattr + attribute-lookup overhead on the hot path.
-_TORCH_IS_COMPILING: Any = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-_TORCH_JIT_IS_TRACING: Any = getattr(getattr(torch, "jit", None), "is_tracing", None)
+logger = logging.getLogger(__name__)
 
 try:
     from intel_npu_acceleration.device import _C
@@ -41,20 +38,7 @@ def _should_bypass_c() -> bool:
     npu_func = sys.modules.get("intel_npu_acceleration.functional")
     if npu_func is not None and getattr(npu_func, "_IS_COMPILING", False):
         return True
-    # Modern torch: use cached compiler is_compiling if available
-    if _TORCH_IS_COMPILING is not None:
-        try:
-            if _TORCH_IS_COMPILING():
-                return True
-        except Exception:
-            pass
-    if _TORCH_JIT_IS_TRACING is not None:
-        try:
-            if _TORCH_JIT_IS_TRACING():  # legacy fallback
-                return True
-        except Exception:
-            pass
-    return False
+    return is_torch_compiling()
 
 
 def _is_proxy(*args) -> bool:

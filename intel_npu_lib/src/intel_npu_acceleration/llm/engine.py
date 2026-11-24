@@ -6,6 +6,8 @@ Provides standard from_pretrained, generate, and stream_generate APIs.
 from __future__ import annotations
 
 import gc
+import hashlib
+import json
 import logging
 import os
 import re
@@ -27,6 +29,84 @@ if TYPE_CHECKING:
     from intel_npu_acceleration.frontend.graph_module import NPUGraphModule
 
 logger = logging.getLogger("intel_npu_acceleration.llm")
+_SUPPORTED_HF_MODEL_TYPES = {"llama", "mistral"}
+
+
+def _from_pretrained_with_fallback(loader: Any, model_id: str, **kwargs: Any) -> Any:
+    """Retry online only for a missing cached remote model, not arbitrary failures."""
+    try:
+        return loader.from_pretrained(model_id, local_files_only=True, **kwargs)
+    except OSError as exc:
+        message = str(exc).lower()
+        cache_miss = any(
+            marker in message
+            for marker in ("cached files", "cached file", "local cache", "local_files_only")
+        )
+        if os.path.isdir(model_id) or not cache_miss:
+            raise
+        try:
+            return loader.from_pretrained(model_id, local_files_only=False, **kwargs)
+        except Exception as fallback_exc:
+            raise RuntimeError(
+                f"Local cache load failed ({exc}); online load also failed ({fallback_exc})"
+            ) from fallback_exc
+
+
+def _validate_hf_config(hf_config: Any) -> None:
+    """Reject architectures whose semantics the fused Llama-family graph cannot preserve."""
+    model_type = getattr(hf_config, "model_type", None)
+    if model_type not in _SUPPORTED_HF_MODEL_TYPES:
+        supported = ", ".join(sorted(_SUPPORTED_HF_MODEL_TYPES))
+        raise ValueError(
+            f"Unsupported Hugging Face model_type={model_type!r}; supported types: {supported}."
+        )
+    if getattr(hf_config, "hidden_act", "silu") not in ("silu", "swish"):
+        raise ValueError("NPUCausalLM currently supports only SiLU/SwiGLU MLP activations.")
+    if getattr(hf_config, "attention_bias", False) or getattr(hf_config, "mlp_bias", False):
+        raise ValueError("NPUCausalLM does not yet support attention or MLP projection biases.")
+    rope_scaling = getattr(hf_config, "rope_scaling", None)
+    if rope_scaling:
+        rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
+        if rope_type != "default" or float(rope_scaling.get("factor", 1.0)) != 1.0:
+            raise ValueError("NPUCausalLM does not yet support scaled or variant RoPE configurations.")
+    n_heads = getattr(hf_config, "num_attention_heads", 0)
+    n_kv_heads = getattr(hf_config, "num_key_value_heads", None) or n_heads
+    head_dim = getattr(hf_config, "head_dim", None)
+    if not n_heads or not n_kv_heads or n_heads % n_kv_heads:
+        raise ValueError("The attention head counts must be positive and divisible for GQA.")
+    resolved_head_dim = head_dim or getattr(hf_config, "hidden_size", 0) // n_heads
+    if not resolved_head_dim or resolved_head_dim % 2:
+        raise ValueError("NPUCausalLM requires an even, positive attention head dimension for RoPE.")
+    hidden_size = getattr(hf_config, "hidden_size", 0)
+    if not head_dim and (not hidden_size or hidden_size % n_heads):
+        raise ValueError("hidden_size must be divisible by num_attention_heads when head_dim is omitted.")
+
+
+def _sample_token(
+    logits: torch.Tensor,
+    temperature: float,
+    repetition_penalty: float,
+    seen_token_ids: torch.Tensor,
+) -> int:
+    """Sample one token while reusing a tensor of seen IDs across decode steps."""
+    flat_logits = logits.reshape(-1)
+    original_values = None
+    if repetition_penalty > 1.0 and seen_token_ids.numel():
+        original_values = flat_logits.index_select(0, seen_token_ids).clone()
+        penalized = torch.where(
+            original_values < 0,
+            original_values * repetition_penalty,
+            original_values / repetition_penalty,
+        )
+        flat_logits.index_copy_(0, seen_token_ids, penalized)
+    try:
+        if temperature > 0.0:
+            probs = torch.softmax(flat_logits / temperature, dim=-1)
+            return int(torch.multinomial(probs, num_samples=1))
+        return int(torch.argmax(flat_logits))
+    finally:
+        if original_values is not None:
+            flat_logits.index_copy_(0, seen_token_ids, original_values)
 
 
 class NPUCausalLM:
@@ -49,7 +129,9 @@ class NPUCausalLM:
 
         # Precompute static RoPE tables & slice views matching compiled graph precision
         self.freqs_cos, self.freqs_sin = precompute_freqs_cis(
-            config.dim // config.n_heads, config.max_seq_len * 2, config.rope_theta
+            config.head_dim or config.dim // config.n_heads,
+            config.max_seq_len * 2,
+            config.rope_theta,
         )
         input_dtype = torch.float16
         if hasattr(npu_model, "target_torch_dtypes") and len(npu_model.target_torch_dtypes) > 1:
@@ -81,38 +163,24 @@ class NPUCausalLM:
         """Load and instantiate a hardware-accelerated LLM for Intel NPU."""
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
+        if max_seq_len <= 0:
+            raise ValueError("max_seq_len must be positive")
+
         npu.enable_turbo()
         npu.set_performance_hint("LATENCY")
+        revision_kwargs = {"revision": kwargs["revision"]} if "revision" in kwargs else {}
 
         # Resolve persistent binary cache location
         resolved_cache_dir = cache_dir or npu.get_cache_dir() or os.path.abspath("npu_cache")
         os.makedirs(resolved_cache_dir, exist_ok=True)
 
-        clean_name = re.sub(r"[^\w\-_\.]", "_", os.path.basename(model_id_or_path.rstrip("/\\")))
-        normalized_name = clean_name.lower().replace("-", "_")
-        q_tag = f"_{quantization}" if quantization in ("int8", "int4", "int4_sym") else ""
-        candidate_blobs = [
-            os.path.join(resolved_cache_dir, f"{clean_name}{q_tag}_seq{max_seq_len}_gqa_l0.blob"),
-            os.path.join(resolved_cache_dir, f"{normalized_name}{q_tag}_seq{max_seq_len}_gqa_l0.blob"),
-        ]
-        blob_path = candidate_blobs[0]
-        for c in candidate_blobs:
-            if os.path.exists(c):
-                blob_path = c
-                break
-
         # Load Tokenizer
         logger.info(f"Loading tokenizer for '{model_id_or_path}'...")
-        try:
-            tokenizer = AutoTokenizer.from_pretrained(model_id_or_path, local_files_only=True)
-        except Exception:
-            tokenizer = AutoTokenizer.from_pretrained(model_id_or_path)
+        tokenizer = _from_pretrained_with_fallback(AutoTokenizer, model_id_or_path, **revision_kwargs)
 
         # Inspect HuggingFace architecture configuration
-        try:
-            hf_config = AutoConfig.from_pretrained(model_id_or_path, local_files_only=True)
-        except Exception:
-            hf_config = AutoConfig.from_pretrained(model_id_or_path)
+        hf_config = _from_pretrained_with_fallback(AutoConfig, model_id_or_path, **revision_kwargs)
+        _validate_hf_config(hf_config)
 
         cfg = NPUTransformerConfig(
             dim=getattr(hf_config, "hidden_size", 576),
@@ -124,6 +192,24 @@ class NPUCausalLM:
             norm_eps=getattr(hf_config, "rms_norm_eps", 1e-5),
             max_seq_len=max_seq_len,
             rope_theta=getattr(hf_config, "rope_theta", 100000.0),
+            head_dim=getattr(hf_config, "head_dim", None),
+            sliding_window=getattr(hf_config, "sliding_window", None),
+        )
+        clean_name = re.sub(r"[^\w\-.]", "_", os.path.basename(model_id_or_path.rstrip("/\\")))
+        identity = {
+            "model": model_id_or_path,
+            "revision": kwargs.get("revision", "main"),
+            "config": hf_config.to_dict() if hasattr(hf_config, "to_dict") else vars(hf_config),
+            "max_seq_len": max_seq_len,
+            "precision": precision,
+            "quantization": quantization,
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, default=str).encode()
+        ).hexdigest()[:16]
+        blob_path = os.path.join(
+            resolved_cache_dir,
+            f"{clean_name}_seq{max_seq_len}_{quantization}_{precision}_{fingerprint}_gqa_l0.blob",
         )
 
         # 1. Fast Path: Instant Hardware Binary Reload
@@ -143,10 +229,12 @@ class NPUCausalLM:
         logger.info(f"Compiling '{model_id_or_path}' into native NPU hardware binary...")
         raw_model = StatefulCausalLM(cfg).eval()
 
-        try:
-            hf_model = AutoModelForCausalLM.from_pretrained(model_id_or_path, dtype=torch.float32, local_files_only=True)
-        except Exception:
-            hf_model = AutoModelForCausalLM.from_pretrained(model_id_or_path, dtype=torch.float32)
+        hf_model = _from_pretrained_with_fallback(
+            AutoModelForCausalLM, model_id_or_path, dtype=torch.float32, **revision_kwargs
+        )
+
+        if not getattr(hf_config, "tie_word_embeddings", False) and "lm_head.weight" not in hf_model.state_dict():
+            raise ValueError("This checkpoint has untied embeddings but does not contain lm_head.weight.")
 
         raw_model.load_huggingface_state_dict(hf_model.state_dict())
         del hf_model
@@ -164,8 +252,9 @@ class NPUCausalLM:
                 npu.nn.quantize(raw_model, mode=quantization)
 
         compile_input_token = torch.tensor([[65]], dtype=torch.long)
-        compile_cos = torch.zeros(1, cfg.dim // (2 * cfg.n_heads))
-        compile_sin = torch.zeros(1, cfg.dim // (2 * cfg.n_heads))
+        rotary_dim = (cfg.head_dim or cfg.dim // cfg.n_heads) // 2
+        compile_cos = torch.zeros(1, rotary_dim)
+        compile_sin = torch.zeros(1, rotary_dim)
         compile_mask = torch.zeros(1, 1, 1, cfg.max_seq_len)
 
         t_compile = time.perf_counter()
@@ -194,15 +283,65 @@ class NPUCausalLM:
         if self.raw_model is not None:
             self.raw_model.reset_hardware_cache()
 
+    def _tokenize_prompt(self, prompt: str | list[dict[str, str]]) -> list[int]:
+        if isinstance(prompt, str):
+            encoded = self.tokenizer(prompt, return_tensors="pt")["input_ids"]
+        elif isinstance(prompt, list):
+            apply_template = getattr(self.tokenizer, "apply_chat_template", None)
+            if apply_template is None:
+                raise ValueError("A list of chat messages requires a tokenizer with a chat template.")
+            encoded = apply_template(prompt, tokenize=True, add_generation_prompt=True, return_tensors="pt")
+        else:
+            raise TypeError("prompt must be text or a list of chat messages")
+        if isinstance(encoded, dict):
+            encoded = encoded["input_ids"]
+        if isinstance(encoded, torch.Tensor):
+            if encoded.ndim == 2 and encoded.shape[0] != 1:
+                raise ValueError("NPUCausalLM currently accepts one prompt at a time.")
+            tokens = encoded.reshape(-1).tolist()
+        else:
+            tokens = list(encoded)
+        if not tokens:
+            bos_token_id = getattr(self.tokenizer, "bos_token_id", None)
+            if bos_token_id is None:
+                raise ValueError("The tokenizer produced an empty prompt and has no BOS token.")
+            tokens = [int(bos_token_id)]
+        return [int(token) for token in tokens]
+
+    def _mark_visible_position(self, mask: torch.Tensor, position: int) -> None:
+        window = self.config.sliding_window
+        if window is not None and window > 0:
+            expired = max(0, position - window + 1)
+            if expired:
+                mask[..., :expired] = float("-inf")
+        mask[0, 0, 0, position] = 0.0
+
     def stream_generate(
         self,
-        prompt: str,
+        prompt: str | list[dict[str, str]],
         max_new_tokens: int = 50,
         temperature: float = 0.0,
         repetition_penalty: float = 1.1,
     ) -> Iterator[str]:
         """Generate text in streaming mode, yielding decoded token strings in real-time."""
-        tokens = self.tokenizer(prompt, return_tensors="pt")["input_ids"][0].tolist()
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens must be non-negative")
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+        if repetition_penalty <= 0:
+            raise ValueError("repetition_penalty must be positive")
+        if max_new_tokens == 0:
+            self.last_metrics = {
+                "tokens_generated": 0,
+                "ttft_ms": 0.0,
+                "avg_decode_ms": 0.0,
+                "throughput_tok_s": 0.0,
+                "total_time_s": 0.0,
+            }
+            return
+        tokens = self._tokenize_prompt(prompt)
+        tokens = tokens[-self.config.max_seq_len :]
+        max_new_tokens = min(max_new_tokens, self.config.max_seq_len - len(tokens) + 1)
         self.reset_states()
 
         input_t = self._input_t
@@ -212,7 +351,9 @@ class NPUCausalLM:
         cached_cos = self._cached_cos
         cached_sin = self._cached_sin
         config = self.config
-        seen_tokens = set(tokens)
+        seen_token_ids = torch.zeros(len(tokens) + max_new_tokens, dtype=torch.long)
+        seen_token_ids[: len(tokens)] = torch.tensor(tokens, dtype=torch.long)
+        seen_token_count = len(tokens)
 
         t_start = time.perf_counter()
         decode_latencies: list[float] = []
@@ -226,7 +367,7 @@ class NPUCausalLM:
                 input_t[0, 0] = tok_id
                 cos = cached_cos[start_pos]
                 sin = cached_sin[start_pos]
-                mask[0, 0, 0, start_pos] = 0.0
+                self._mark_visible_position(mask, start_pos)
                 infer_fn(input_t, cos, sin, mask)
 
             t_prefill_done = time.perf_counter()
@@ -246,7 +387,7 @@ class NPUCausalLM:
                 input_t[0, 0] = next_token
                 cos = cached_cos[curr_pos]
                 sin = cached_sin[curr_pos]
-                mask[0, 0, 0, curr_pos] = 0.0
+                self._mark_visible_position(mask, curr_pos)
                 t0 = time.perf_counter()
                 self.npu_model.infer_direct_async(input_t, cos, sin, mask)
 
@@ -254,33 +395,14 @@ class NPUCausalLM:
                     logits = self.npu_model.wait_direct()
                     decode_latencies.append((time.perf_counter() - t0) * 1000.0)
 
-                    # Vectorized sampling
-                    if temperature == 0.0 and repetition_penalty == 1.0:
-                        chosen_token = int(torch.argmax(logits))
-                    else:
-                        flat_logits = logits.view(-1)
-                        if repetition_penalty > 1.0 and seen_tokens:
-                            past_list = list(seen_tokens)
-                            orig_vals = flat_logits[past_list].clone()
-                            flat_logits[past_list] = torch.where(
-                                orig_vals < 0,
-                                orig_vals * repetition_penalty,
-                                orig_vals / repetition_penalty,
-                            )
-                            if temperature > 0.0:
-                                probs = torch.softmax(flat_logits / temperature, dim=-1)
-                                chosen_token = int(torch.multinomial(probs, num_samples=1))
-                            else:
-                                chosen_token = int(torch.argmax(flat_logits))
-                            flat_logits[past_list] = orig_vals
-                        else:
-                            if temperature > 0.0:
-                                probs = torch.softmax(flat_logits / temperature, dim=-1)
-                                chosen_token = int(torch.multinomial(probs, num_samples=1))
-                            else:
-                                chosen_token = int(torch.argmax(flat_logits))
-
-                    seen_tokens.add(chosen_token)
+                    chosen_token = _sample_token(
+                        logits,
+                        temperature,
+                        repetition_penalty,
+                        seen_token_ids[:seen_token_count],
+                    )
+                    seen_token_ids[seen_token_count] = chosen_token
+                    seen_token_count += 1
                     generated_tokens.append(chosen_token)
 
                     # Dispatch next token inference asynchronously into NPU hardware pipeline
@@ -296,7 +418,7 @@ class NPUCausalLM:
                         input_t[0, 0] = chosen_token
                         cos = cached_cos[next_pos]
                         sin = cached_sin[next_pos]
-                        mask[0, 0, 0, next_pos] = 0.0
+                        self._mark_visible_position(mask, next_pos)
                         t0 = time.perf_counter()
                         self.npu_model.infer_direct_async(input_t, cos, sin, mask)
 
@@ -315,39 +437,20 @@ class NPUCausalLM:
                     input_t[0, 0] = next_token
                     cos = cached_cos[curr_pos]
                     sin = cached_sin[curr_pos]
-                    mask[0, 0, 0, curr_pos] = 0.0
+                    self._mark_visible_position(mask, curr_pos)
 
                     t0 = time.perf_counter()
                     logits = infer_fn(input_t, cos, sin, mask)
                     decode_latencies.append((time.perf_counter() - t0) * 1000.0)
 
-                    # Vectorized sampling
-                    if temperature == 0.0 and repetition_penalty == 1.0:
-                        next_token = int(torch.argmax(logits))
-                    else:
-                        flat_logits = logits.view(-1)
-                        if repetition_penalty > 1.0 and seen_tokens:
-                            past_list = list(seen_tokens)
-                            orig_vals = flat_logits[past_list].clone()
-                            flat_logits[past_list] = torch.where(
-                                orig_vals < 0,
-                                orig_vals * repetition_penalty,
-                                orig_vals / repetition_penalty,
-                            )
-                            if temperature > 0.0:
-                                probs = torch.softmax(flat_logits / temperature, dim=-1)
-                                next_token = int(torch.multinomial(probs, num_samples=1))
-                            else:
-                                next_token = int(torch.argmax(flat_logits))
-                            flat_logits[past_list] = orig_vals
-                        else:
-                            if temperature > 0.0:
-                                probs = torch.softmax(flat_logits / temperature, dim=-1)
-                                next_token = int(torch.multinomial(probs, num_samples=1))
-                            else:
-                                next_token = int(torch.argmax(flat_logits))
-
-                    seen_tokens.add(next_token)
+                    next_token = _sample_token(
+                        logits,
+                        temperature,
+                        repetition_penalty,
+                        seen_token_ids[:seen_token_count],
+                    )
+                    seen_token_ids[seen_token_count] = next_token
+                    seen_token_count += 1
                     generated_tokens.append(next_token)
                     tok_text = self.tokenizer.decode([next_token])
                     yield tok_text
@@ -369,7 +472,7 @@ class NPUCausalLM:
 
     def generate(
         self,
-        prompt: str,
+        prompt: str | list[dict[str, str]],
         max_new_tokens: int = 50,
         temperature: float = 0.0,
         repetition_penalty: float = 1.1,

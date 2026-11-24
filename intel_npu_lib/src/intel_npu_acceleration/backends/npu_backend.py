@@ -111,37 +111,12 @@ def _safe_device(spec: Any, fallback: str = "cpu") -> torch.device:
         return torch.device(fallback)
 
 
-def _package_version() -> str:
-    """Return the installed distribution version (never hardcode it)."""
-    try:
-        from importlib.metadata import version as _dist_version
-
-        return _dist_version("intel_npu_acceleration")
-    except Exception:
-        return "0.2.0"
-
-
-def _tracing() -> bool:
-    """True while TorchDynamo/FX is capturing a graph.
-
-    Our ``torch.accelerator`` patches exist to fix *runtime* dispatch. During
-    tracing they must behave exactly like stock torch: patched wrappers that
-    return live objects (e.g. Stream handles) cannot be reconstructed by
-    Dynamo and break compilation of any traced code that touches them.
-    """
-    try:
-        compiler = getattr(torch, "compiler", None)
-        is_compiling = getattr(compiler, "is_compiling", None)
-        if is_compiling is not None and is_compiling():
-            return True
-    except Exception:
-        pass
-    try:
-        if torch.jit.is_tracing():
-            return True
-    except Exception:
-        pass
-    return False
+from intel_npu_acceleration.utils import (
+    get_package_version as _package_version,
+)
+from intel_npu_acceleration.utils import (
+    is_torch_compiling as _tracing,
+)
 
 
 def _fallback_to_zero_on_npu_error(orig_fn):

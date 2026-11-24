@@ -292,16 +292,23 @@ ov::InferRequest NPUBackend::getOrCachedInferRequest(const std::string& key) {
     // Thread-local storage gives us zero-overhead reuse for the common
     // single-threaded case, and full isolation for concurrent callers.
     thread_local std::unordered_map<std::string, ov::InferRequest> tl_requests;
+    thread_local std::list<std::string> tl_request_order;
+    thread_local std::unordered_map<std::string, std::list<std::string>::iterator> tl_order_iters;
     thread_local uint64_t tl_cache_version = 0;
 
     uint64_t current_version = m_cache_version.load(std::memory_order_relaxed);
     if (tl_cache_version != current_version) {
         tl_requests.clear();
+        tl_request_order.clear();
+        tl_order_iters.clear();
         tl_cache_version = current_version;
     }
 
     auto tl_it = tl_requests.find(key);
     if (tl_it != tl_requests.end()) {
+        tl_request_order.erase(tl_order_iters[key]);
+        tl_request_order.push_front(key);
+        tl_order_iters[key] = tl_request_order.begin();
         return tl_it->second;  // Hot path: already have a request for this thread.
     }
 
@@ -317,6 +324,15 @@ ov::InferRequest NPUBackend::getOrCachedInferRequest(const std::string& key) {
     }
 
     tl_requests[key] = compiled.create_infer_request();
+    tl_request_order.push_front(key);
+    tl_order_iters[key] = tl_request_order.begin();
+    constexpr size_t kMaxThreadLocalRequests = 200;
+    if (tl_requests.size() > kMaxThreadLocalRequests) {
+        const std::string& oldest = tl_request_order.back();
+        tl_requests.erase(oldest);
+        tl_order_iters.erase(oldest);
+        tl_request_order.pop_back();
+    }
     return tl_requests[key];
 }
 
