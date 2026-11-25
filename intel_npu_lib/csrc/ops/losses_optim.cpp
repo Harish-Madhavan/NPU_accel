@@ -286,10 +286,9 @@ std::vector<torch::Tensor> npu_sgd_step(torch::Tensor param, torch::Tensor grad,
                                         torch::Tensor momentum_buffer, double lr,
                                         double momentum, double weight_decay,
                                         double dampening, bool nesterov, bool has_momentum_buffer) {
+    // Omit lr from cache key and pass it as a 0-D scalar Parameter so lr schedulers never recompile.
     std::string extra;
     extra.reserve(64);
-    extra += std::to_string(lr);
-    extra += "_";
     extra += std::to_string(momentum);
     extra += "_";
     extra += std::to_string(weight_decay);
@@ -306,6 +305,8 @@ std::vector<torch::Tensor> npu_sgd_step(torch::Tensor param, torch::Tensor grad,
 
     auto arg_p = std::make_shared<ov::opset1::Parameter>(elem_type, p_shape);
     auto arg_g = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad), g_shape);
+    auto arg_lr = std::make_shared<ov::opset1::Parameter>(elem_type, ov::Shape{});
+    auto lr_t = torch::full({}, lr, param.options().device(torch::kCPU));
 
     std::shared_ptr<ov::Node> effective_grad = arg_g;
     if (weight_decay != 0.0) {
@@ -314,12 +315,10 @@ std::vector<torch::Tensor> npu_sgd_step(torch::Tensor param, torch::Tensor grad,
         effective_grad = std::make_shared<ov::opset1::Add>(arg_g, decay);
     }
 
-    auto lr_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(lr)});
-
     if (momentum != 0.0) {
         std::shared_ptr<ov::Node> new_buf;
-        ov::ParameterVector params = {arg_p, arg_g};
-        std::vector<torch::Tensor> inputs = {param, grad};
+        ov::ParameterVector params = {arg_p, arg_g, arg_lr};
+        std::vector<torch::Tensor> inputs = {param, grad, lr_t};
 
         if (!has_momentum_buffer) {
             new_buf = effective_grad;
@@ -346,25 +345,25 @@ std::vector<torch::Tensor> npu_sgd_step(torch::Tensor param, torch::Tensor grad,
             update_dir = new_buf;
         }
 
-        auto step_val = std::make_shared<ov::opset1::Multiply>(update_dir, lr_c);
+        auto step_val = std::make_shared<ov::opset1::Multiply>(update_dir, arg_lr);
         auto new_p = std::make_shared<ov::opset1::Subtract>(arg_p, step_val);
 
-        std::string key = get_key("sgd_step", inputs, extra);
+        std::string key = get_key("sgd_step", {param, grad}, extra);
         auto model = std::make_shared<ov::Model>(
             ov::OutputVector{new_p, new_buf},
             params
         );
         return execute_multi_output_op(key, model, inputs);
     } else {
-        auto step_val = std::make_shared<ov::opset1::Multiply>(effective_grad, lr_c);
+        auto step_val = std::make_shared<ov::opset1::Multiply>(effective_grad, arg_lr);
         auto new_p = std::make_shared<ov::opset1::Subtract>(arg_p, step_val);
 
         std::string key = get_key("sgd_step", {param, grad}, extra);
         auto model = std::make_shared<ov::Model>(
             ov::OutputVector{new_p},
-            ov::ParameterVector{arg_p, arg_g}
+            ov::ParameterVector{arg_p, arg_g, arg_lr}
         );
-        auto out_p = execute_op(key, model, {param, grad});
+        auto out_p = execute_op(key, model, {param, grad, lr_t});
         return {out_p, momentum_buffer};
     }
 }

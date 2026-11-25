@@ -737,7 +737,7 @@ def _compile_and_cache_ov(
             performance_hint, num_streams, precision, op_count=op_count, has_quantized=has_quantized
         )
 
-    logger.info(f"Compiling model for {target_device}...")
+    logger.debug(f"Compiling model for {target_device}...")
     compiled = _compile_with_ladder(
         core, ov_model, target_device, performance_hint, num_streams, precision, config
     )
@@ -870,7 +870,7 @@ def compile_to_npu(
             "multi-stream parallel NPU execution!"
         )
 
-    logger.info("Starting NPU Compilation...")
+    logger.debug("Starting NPU Compilation...")
     try:
         traced = _trace_model(model)
         example_input_tuple = _sanitize_dynamo_inputs(_to_example_tuple(example_input))

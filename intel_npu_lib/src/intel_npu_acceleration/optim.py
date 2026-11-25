@@ -14,6 +14,56 @@ from . import _functional as F_npu
 __all__ = ["NPUAdam", "NPUAdamW", "NPUSGD", "clip_grad_norm_"]
 
 
+_OPTIM_MICRO_THRESHOLD = 4096
+
+
+def _adam_step_param(
+    p: torch.Tensor,
+    grad: torch.Tensor,
+    state: dict,
+    lr: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    weight_decay: float,
+    decoupled: bool,
+) -> None:
+    """Apply one Adam or AdamW parameter update (CPU fast-path for tiny tensors, NPU otherwise)."""
+    if len(state) == 0:
+        state["step"] = 0
+        state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+        state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+
+    state["step"] += 1
+    step = state["step"]
+    exp_avg = state["exp_avg"]
+    exp_avg_sq = state["exp_avg_sq"]
+
+    if p.numel() < _OPTIM_MICRO_THRESHOLD:
+        if decoupled:
+            if weight_decay != 0.0:
+                p.data.mul_(1.0 - lr * weight_decay)
+            g = grad
+        elif weight_decay != 0.0:
+            g = grad.add(p.data, alpha=weight_decay)
+        else:
+            g = grad
+        exp_avg.lerp_(g, 1.0 - beta1)
+        exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+        step_size = lr / (1.0 - beta1**step)
+        denom = (exp_avg_sq / (1.0 - beta2**step)).sqrt_().add_(eps)
+        p.data.addcdiv_(exp_avg, denom, value=-step_size)
+        return
+
+    step_fn = F_npu.adamw_step if decoupled else F_npu.adam_step
+    new_p, new_exp_avg, new_exp_avg_sq = step_fn(
+        p.data, grad, exp_avg, exp_avg_sq, lr, beta1, beta2, eps, weight_decay, step
+    )
+    p.data.copy_(new_p)
+    exp_avg.copy_(new_exp_avg)
+    exp_avg_sq.copy_(new_exp_avg_sq)
+
+
 def _run_closure(closure: Callable[[], float] | None) -> float | None:
     """Evaluate the optimizer closure with grads enabled, if one was given."""
     if closure is None:
@@ -92,25 +142,9 @@ class NPUAdam(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                grad = p.grad
-
-                state = self.state[p]
-                if len(state) == 0:
-                    state["step"] = 0
-                    state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                    state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-
-                state["step"] += 1
-                step = state["step"]
-                exp_avg = state["exp_avg"]
-                exp_avg_sq = state["exp_avg_sq"]
-
-                new_p, new_exp_avg, new_exp_avg_sq = F_npu.adam_step(
-                    p.data, grad, exp_avg, exp_avg_sq, lr, beta1, beta2, eps, weight_decay, step
+                _adam_step_param(
+                    p, p.grad, self.state[p], lr, beta1, beta2, eps, weight_decay, decoupled=False
                 )
-                p.data.copy_(new_p)
-                exp_avg.copy_(new_exp_avg)
-                exp_avg_sq.copy_(new_exp_avg_sq)
 
         return loss
 
@@ -179,25 +213,9 @@ class NPUAdamW(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                grad = p.grad
-
-                state = self.state[p]
-                if len(state) == 0:
-                    state["step"] = 0
-                    state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                    state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-
-                state["step"] += 1
-                step = state["step"]
-                exp_avg = state["exp_avg"]
-                exp_avg_sq = state["exp_avg_sq"]
-
-                new_p, new_exp_avg, new_exp_avg_sq = F_npu.adamw_step(
-                    p.data, grad, exp_avg, exp_avg_sq, lr, beta1, beta2, eps, weight_decay, step
+                _adam_step_param(
+                    p, p.grad, self.state[p], lr, beta1, beta2, eps, weight_decay, decoupled=True
                 )
-                p.data.copy_(new_p)
-                exp_avg.copy_(new_exp_avg)
-                exp_avg_sq.copy_(new_exp_avg_sq)
 
         return loss
 

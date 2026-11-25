@@ -513,6 +513,24 @@ class NPUGraphModule(torch.nn.Module):
                     if self._fallback_module is not None:
                         return self._fallback_module(*args)
                     raise RuntimeError("Folded parameter mutated in-place without fallback module.")
+        if self.num_streams == 1:
+            req = self.infer_requests[0]
+            with self._request_locks[0]:
+                if not self._request_busy[0]:
+                    leased = None
+                    try:
+                        self._bind_inputs(req, 0, args)
+                        leased = self._lease_outputs(req, 0)
+                        req.infer()
+                        outputs = self._collect_outputs(req, leased, 0)
+                        return outputs[0] if len(outputs) == 1 else tuple(outputs)
+                    except Exception:
+                        if leased is not None:
+                            for j, buf in enumerate(leased):
+                                pool = self.output_pools[j]
+                                if buf is not None and pool is not None:
+                                    pool.release(id(buf), buf)
+                        raise
         idx, req = self._reserve_request(wait=True)
         with self._request_locks[idx]:
             leased = None

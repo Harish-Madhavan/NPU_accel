@@ -1,7 +1,13 @@
 #include "include/device.h"
 
+#include <cstdlib>
 #include <iostream>
 #include <vector>
+
+static bool is_npu_verbose() {
+    const char* v = std::getenv("INTEL_NPU_VERBOSE");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 
 // ---------------------------------------------------------------------------
 // Singleton accessor
@@ -22,8 +28,10 @@ void NPUBackend::probeProperties() {
         for (const auto& p : props) {
             m_supported_props.insert(std::string(p));
         }
-        std::cout << "[Intel NPU] Driver supports " << m_supported_props.size() << " properties."
-                  << std::endl;
+        if (is_npu_verbose()) {
+            std::cout << "[Intel NPU] Driver supports " << m_supported_props.size() << " properties."
+                      << std::endl;
+        }
     } catch (const std::exception& e) {
         // Older drivers may not implement ov::supported_properties; carry on.
         std::cerr << "[Intel NPU] Could not probe supported properties: " << e.what() << std::endl;
@@ -66,12 +74,16 @@ NPUBackend::NPUBackend() {
                 m_context = *m_zero_context;
                 m_has_context = true;
                 m_has_zero_context = true;
-                std::cout << "[Intel NPU] Level Zero ZeroContext & ze_context_handle acquired." << std::endl;
+                if (is_npu_verbose()) {
+                    std::cout << "[Intel NPU] Level Zero ZeroContext & ze_context_handle acquired." << std::endl;
+                }
             } catch (const std::exception&) {
                 try {
                     m_context = m_core->get_default_context("NPU");
                     m_has_context = true;
-                    std::cout << "[Intel NPU] Level Zero RemoteContext acquired." << std::endl;
+                    if (is_npu_verbose()) {
+                        std::cout << "[Intel NPU] Level Zero RemoteContext acquired." << std::endl;
+                    }
                 } catch (const std::exception& e2) {
                     std::cerr << "[Intel NPU] RemoteContext unavailable: " << e2.what() << std::endl;
                 }
@@ -104,7 +116,9 @@ NPUBackend::NPUBackend() {
             for (const auto& ps : L0_PROPS) {
                 if (isPropertySupported(ps.key)) {
                     global_props[ps.key] = ps.val;
-                    std::cout << "[Intel NPU] Setting " << ps.key << "=" << ps.val << std::endl;
+                    if (is_npu_verbose()) {
+                        std::cout << "[Intel NPU] Setting " << ps.key << "=" << ps.val << std::endl;
+                    }
                 }
             }
 
