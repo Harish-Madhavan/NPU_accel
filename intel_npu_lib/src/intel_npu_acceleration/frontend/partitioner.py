@@ -1,5 +1,6 @@
 import copy
 import logging
+import operator
 from typing import Any
 
 import torch
@@ -241,6 +242,66 @@ def _split_and_retry(
         logger.debug(f"Segment split retry failed for '{name}': {e}. Falling back to CPU.")
 
 
+def _is_non_tensor_getitem(node: torch.fx.Node) -> bool:
+    """True when getitem/getattr indexes a non-tensor producer (e.g. a tuple from MHA)."""
+    if node.op != "call_function" or node.target not in (operator.getitem, getattr):
+        return False
+    if not node.args or not isinstance(node.args[0], torch.fx.Node):
+        return False
+    producer = node.args[0]
+    if producer.op in ("placeholder", "get_attr"):
+        return False
+    val = producer.meta.get("val")
+    if val is None:
+        val = producer.meta.get("example_value")
+    return not isinstance(val, torch.Tensor)
+
+
+def _attach_hybrid_interface(
+    mod: torch.nn.Module,
+    performance_hint: str,
+    num_streams: int,
+    clone_outputs: bool,
+    npu_subs: list[str],
+    cpu_subs: list[str],
+) -> torch.nn.Module:
+    """Attach NPU hybrid execution & async interface methods to a partitioned or fallback module."""
+    from .graph_module import NPUAsyncFuture
+
+    def reset_states():
+        for child in mod.children():
+            if hasattr(child, "reset_states"):
+                child.reset_states()
+
+    def infer_async(*args):
+        return mod(*args)
+
+    def wait_async(handle):
+        return handle
+
+    def submit(*args, **kwargs):
+        res = mod(*args, **kwargs)
+        fut = NPUAsyncFuture(mod, 0)
+        fut._result = res
+        fut._completed = True
+        return fut
+
+    def batch_infer(inputs_list):
+        return [mod(*(inp if isinstance(inp, tuple) else (inp,))) for inp in inputs_list]
+
+    mod.reset_states = reset_states
+    mod.infer_async = infer_async
+    mod.wait_async = wait_async
+    mod.submit = submit
+    mod.batch_infer = batch_infer
+    mod.npu_submodules = npu_subs
+    mod.cpu_submodules = cpu_subs
+    mod.performance_hint = performance_hint
+    mod.num_streams = num_streams
+    mod.clone_outputs = clone_outputs
+    return mod
+
+
 def partition_and_compile_hybrid(
     model: torch.nn.Module,
     traced: torch.fx.GraphModule,
@@ -265,6 +326,7 @@ def partition_and_compile_hybrid(
     # Pre-compute partition map to ensure monotonically increasing partition IDs.
     # This mathematically guarantees there are no cycles in the split graph.
     partition_map = {}
+    node_supported: dict[torch.fx.Node, bool] = {}
     current_partition = 0
     prev_is_supported = None
 
@@ -276,7 +338,14 @@ def partition_and_compile_hybrid(
             partition_map[node] = current_partition
             continue
 
-        is_supported = _is_node_supported(node, model)
+        if _is_non_tensor_getitem(node) and node.args[0] in node_supported:
+            # Keep tuple/object unpacking with its producer so NPU submodules
+            # never receive raw Python tuples as tensor inputs.
+            is_supported = node_supported[node.args[0]]
+        else:
+            is_supported = _is_node_supported(node, model)
+
+        node_supported[node] = is_supported
 
         if prev_is_supported is None:
             prev_is_supported = is_supported
@@ -286,12 +355,26 @@ def partition_and_compile_hybrid(
 
         partition_map[node] = current_partition
 
+    if current_partition == 0 and prev_is_supported is False:
+        logger.info("Partition: Entire graph is unsupported on NPU; keeping on CPU.")
+        return _attach_hybrid_interface(
+            traced, performance_hint, num_streams, clone_outputs, [], ["root"]
+        )
+
     def classify_node(node: torch.fx.Node) -> int:
         return partition_map.get(node, 0)
 
     from torch.fx.passes.split_module import split_module
 
-    split_parent = split_module(traced, model, classify_node)
+    try:
+        split_parent = split_module(traced, model, classify_node)
+    except Exception as e:
+        logger.warning(
+            f"FX graph partitioning failed ({type(e).__name__}: {e}); falling back to CPU execution."
+        )
+        return _attach_hybrid_interface(
+            traced, performance_hint, num_streams, clone_outputs, [], ["root"]
+        )
 
     submod_inputs, submod_outputs = _calibrate_children(split_parent, example_input_tuple)
 
@@ -309,41 +392,11 @@ def partition_and_compile_hybrid(
     for name, child in list(split_parent.named_children()):
         _compile_segment(split_parent, name, child, submod_inputs, submod_outputs, ctx, depth=0)
 
-    from .graph_module import NPUAsyncFuture, NPUGraphModule
+    from .graph_module import NPUGraphModule
 
     npu_subs = [name for name, c in split_parent.named_children() if isinstance(c, NPUGraphModule)]
     cpu_subs = [name for name, c in split_parent.named_children() if not isinstance(c, NPUGraphModule)]
 
-    def reset_states():
-        for child in split_parent.children():
-            if hasattr(child, "reset_states"):
-                child.reset_states()
-
-    def infer_async(*args):
-        return split_parent(*args)
-
-    def wait_async(handle):
-        return handle
-
-    def submit(*args, **kwargs):
-        res = split_parent(*args, **kwargs)
-        fut = NPUAsyncFuture(split_parent, 0)
-        fut._result = res
-        fut._completed = True
-        return fut
-
-    def batch_infer(inputs_list):
-        return [split_parent(*(inp if isinstance(inp, tuple) else (inp,))) for inp in inputs_list]
-
-    split_parent.reset_states = reset_states
-    split_parent.infer_async = infer_async
-    split_parent.wait_async = wait_async
-    split_parent.submit = submit
-    split_parent.batch_infer = batch_infer
-    split_parent.npu_submodules = npu_subs
-    split_parent.cpu_submodules = cpu_subs
-    split_parent.performance_hint = performance_hint
-    split_parent.num_streams = num_streams
-    split_parent.clone_outputs = clone_outputs
-
-    return split_parent
+    return _attach_hybrid_interface(
+        split_parent, performance_hint, num_streams, clone_outputs, npu_subs, cpu_subs
+    )

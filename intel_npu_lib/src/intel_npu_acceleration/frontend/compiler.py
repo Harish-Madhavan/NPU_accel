@@ -190,6 +190,39 @@ def _dequantized_linears(traced: torch.fx.GraphModule) -> Iterator[dict]:
             submod.weight.data = w_data
 
 
+@contextlib.contextmanager
+def _bfloat16_as_fp16(traced: torch.fx.GraphModule, model: torch.nn.Module) -> Iterator[None]:
+    """Temporarily cast bfloat16 parameters/buffers to float16 for OpenVINO conversion.
+
+    Intel NPU vpux-compiler and NumPy lack native bfloat16 tensor support;
+    converting bfloat16 graphs to float16 lets bfloat16 PyTorch models run
+    natively on NPU without crashing.
+    """
+    saved: list[tuple[Any, torch.Tensor]] = []
+    seen: set[int] = set()
+    try:
+        for root in (traced, model):
+            if root is None:
+                continue
+            for mod in root.modules():
+                for param in mod._parameters.values():
+                    if param is not None and id(param) not in seen and getattr(param, "data", None) is not None:
+                        seen.add(id(param))
+                        if param.data.dtype == torch.bfloat16:
+                            saved.append((param, param.data))
+                            param.data = param.data.to(torch.float16)
+                for buf in mod._buffers.values():
+                    if buf is not None and id(buf) not in seen and getattr(buf, "data", None) is not None:
+                        seen.add(id(buf))
+                        if buf.data.dtype == torch.bfloat16:
+                            saved.append((buf, buf.data))
+                            buf.data = buf.data.to(torch.float16)
+        yield
+    finally:
+        for obj, orig_data in saved:
+            obj.data = orig_data
+
+
 def _collect_stateful_modules(model: torch.nn.Module, traced: torch.fx.GraphModule) -> list:
     """Collect NPUStatefulKVCache submodules in topological order."""
     from intel_npu_acceleration.functional import NPUStatefulKVCache
@@ -291,9 +324,12 @@ def _trace_and_convert_to_ov(
         example_input_tuple = _to_example_tuple(example_input)
     if traced is None:
         traced = _trace_model(model)
-    converted_inputs = _to_converted_inputs(example_input_tuple)
+    converted_inputs = tuple(
+        t.to(torch.float16) if isinstance(t, torch.Tensor) and t.dtype == torch.bfloat16 else t
+        for t in _to_converted_inputs(example_input_tuple)
+    )
     all_placeholder_names = [n.name for n in traced.graph.nodes if n.op == "placeholder"]
-    with _dequantized_linears(traced):
+    with _dequantized_linears(traced), _bfloat16_as_fp16(traced, model):
         ov_model = _convert_to_ov_model(model, converted_inputs)
         ov_model = fold_scalar_parameter_inputs(
             ov_model, example_input_tuple, all_placeholder_names

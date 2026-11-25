@@ -163,3 +163,40 @@ class TestPyTorchConformance:
         opt_dyn = torch.compile(model, backend="npu", dynamic=True)
         x_dyn = torch.randn(5, 16)
         assert_close(opt_dyn(x_dyn), model(x_dyn), atol=1e-2, rtol=1e-2)
+
+    def test_complex_pytorch_modules_compile(self):
+        """Verify hybrid partitioning handles GroupNorm, MultiheadAttention, and TransformerEncoderLayer."""
+        class MHAWrapper(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mha = nn.MultiheadAttention(32, 4, batch_first=True)
+
+            def forward(self, x):
+                out, _ = self.mha(x, x, x)
+                return out
+
+        cases = [
+            (nn.GroupNorm(4, 16), torch.randn(2, 16, 8, 8)),
+            (MHAWrapper(), torch.randn(2, 8, 32)),
+            (
+                nn.TransformerEncoderLayer(d_model=32, nhead=4, dim_feedforward=64, batch_first=True),
+                torch.randn(2, 8, 32),
+            ),
+        ]
+        for mod, x in cases:
+            mod.eval()
+            with torch.no_grad():
+                expected = mod(x)
+                compiled = torch.compile(mod, backend="npu")
+                out = compiled(x)
+                assert_close(out, expected, atol=1e-2, rtol=1e-2)
+
+    def test_bfloat16_compile(self):
+        """Verify bfloat16 models and inputs compile and run on NPU via float16 lowering."""
+        model = nn.Linear(32, 16).to(torch.bfloat16).eval()
+        x = torch.randn(4, 32, dtype=torch.bfloat16)
+        with torch.no_grad():
+            expected = model(x)
+            compiled = torch.compile(model, backend="npu")
+            out = compiled(x)
+            assert_close(out.float(), expected.float(), atol=5e-2, rtol=5e-2)
