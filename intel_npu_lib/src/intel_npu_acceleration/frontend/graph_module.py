@@ -73,6 +73,8 @@ class NPUGraphModule(torch.nn.Module):
         num_streams: int = 1,
         clone_outputs: bool = True,
         all_placeholder_names: list[str] | None = None,
+        folded_guards: list[tuple[int, Any, int]] | None = None,
+        fallback_module: torch.nn.Module | None = None,
     ):
         super().__init__()
         self.compiled_model = compiled_model
@@ -80,6 +82,8 @@ class NPUGraphModule(torch.nn.Module):
         self.performance_hint = performance_hint
         self.num_streams = num_streams
         self.clone_outputs = clone_outputs
+        self._folded_guards = folded_guards or []
+        self._fallback_module = fallback_module
         self.arg_indices = self._build_arg_indices(input_names, all_placeholder_names)
         self.cpu_device = torch.device("cpu")
         self.infer_requests = [self.compiled_model.create_infer_request() for _ in range(num_streams)]
@@ -313,6 +317,7 @@ class NPUGraphModule(torch.nn.Module):
                     if (
                         prev_copy is not None
                         and prev_copy[0]() is val
+                        and not val.is_inference()
                         and prev_copy[1] == val._version
                     ):
                         continue
@@ -323,7 +328,7 @@ class NPUGraphModule(torch.nn.Module):
                         and val.is_contiguous()
                     ):
                         target_view.copy_(val)
-                        last_copy[i] = (weakref.ref(val), val._version)
+                        last_copy[i] = None if val.is_inference() else (weakref.ref(val), val._version)
                         last_shared[i] = None
                     else:
                         last_copy[i] = None
@@ -343,7 +348,7 @@ class NPUGraphModule(torch.nn.Module):
             is_tensor = isinstance(val, torch.Tensor)
             if is_static and target_size < copy_threshold:
                 last_shared[i] = None
-                if is_tensor:
+                if is_tensor and not val.is_inference():
                     prev_copy = last_copy[i]
                     if (
                         prev_copy is not None
@@ -363,7 +368,7 @@ class NPUGraphModule(torch.nn.Module):
                     and val.is_contiguous()
                 ):
                     target_view.copy_(val)
-                    last_copy[i] = (weakref.ref(val), val._version)
+                    last_copy[i] = None if val.is_inference() else (weakref.ref(val), val._version)
                     if keep_alive_out is not None:
                         keep_alive_out.append(val)
                     continue
@@ -381,7 +386,7 @@ class NPUGraphModule(torch.nn.Module):
                 np.copyto(ov_tensor.data, np_view)
             else:
                 last_copy[i] = None
-                if is_tensor:
+                if is_tensor and not val.is_inference():
                     prev_shared = last_shared[i]
                     if (
                         prev_shared is not None
@@ -405,7 +410,7 @@ class NPUGraphModule(torch.nn.Module):
                         np_view = np_view.reshape(())
                     ov_tensor = ov.Tensor(np_view, shared_memory=True)
                     infer_request.set_input_tensor(i, ov_tensor)
-                if is_tensor and keep_obj is val:
+                if is_tensor and keep_obj is val and not val.is_inference():
                     last_shared[i] = (val, val._version, ov_tensor)
                 else:
                     last_shared[i] = None
@@ -501,6 +506,13 @@ class NPUGraphModule(torch.nn.Module):
     # ------------------------------------------------------------------
 
     def forward(self, *args: Any) -> Any:
+        if self._folded_guards:
+            for g_idx, g_ref, g_ver in self._folded_guards:
+                val = args[g_idx]
+                if g_ref() is not val or val.is_inference() or val._version != g_ver:
+                    if self._fallback_module is not None:
+                        return self._fallback_module(*args)
+                    raise RuntimeError("Folded parameter mutated in-place without fallback module.")
         idx, req = self._reserve_request(wait=True)
         with self._request_locks[idx]:
             leased = None

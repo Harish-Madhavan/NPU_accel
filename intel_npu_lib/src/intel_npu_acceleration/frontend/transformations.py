@@ -119,6 +119,74 @@ def fold_scalar_parameter_inputs(
     return ov.Model(results, parameters_to_keep, ov_model.get_friendly_name())
 
 
+def fold_lifted_parameter_inputs(
+    ov_model: ov.Model,
+    example_input_tuple: tuple,
+    all_placeholder_names: list[str],
+) -> tuple[ov.Model, list[int]]:
+    """Fold lifted nn.Module parameters/buffers into OpenVINO Constant nodes.
+
+    TorchDynamo lifts module weights and BatchNorm buffers into GraphModule
+    placeholder inputs (``l_self_..._parameters_...`` / ``_buffers_...``).
+    Converting them to OpenVINO Constants lets OpenVINO's ConstantFolding pass
+    fuse BatchNorm into Conv2d and pre-pack weights for NPU at compile time.
+
+    Returns ``(new_ov_model, folded_arg_indices)``.
+    """
+    import torch
+
+    if torch.is_grad_enabled():
+        return ov_model, []
+
+    placeholder_name_to_idx, cleaned_placeholder_to_idx = _build_placeholder_maps(
+        all_placeholder_names
+    )
+
+    parameters_to_keep = []
+    folded_indices: list[int] = []
+    for i, param in enumerate(ov_model.get_parameters()):
+        name = param.get_friendly_name()
+        name_lower = name.lower()
+        idx = placeholder_name_to_idx.get(name_lower)
+        if idx is None:
+            idx = cleaned_placeholder_to_idx.get(clean_node_name(name), i)
+
+        pname = all_placeholder_names[idx] if idx < len(all_placeholder_names) else name
+        orig_val = example_input_tuple[idx] if idx < len(example_input_tuple) else None
+
+        is_lifted_state = ("_parameters_" in pname or "_buffers_" in pname)
+        if (
+            is_lifted_state
+            and isinstance(orig_val, torch.Tensor)
+            and orig_val.device.type == "cpu"
+        ):
+            t = orig_val.detach().contiguous()
+            if t.dtype == torch.bfloat16:
+                t = t.to(torch.float16)
+            np_val = t.numpy()
+            target_ov_type = param.get_element_type()
+            if target_ov_type == ov.Type.f16 and np_val.dtype != np.float16:
+                np_val = np_val.astype(np.float16)
+            elif target_ov_type == ov.Type.f32 and np_val.dtype != np.float32:
+                np_val = np_val.astype(np.float32)
+            const_node = ops.constant(np_val)
+            param.output(0).replace(const_node.output(0))
+            folded_indices.append(idx)
+        else:
+            parameters_to_keep.append(param)
+
+    if not folded_indices:
+        return ov_model, []
+
+    results = [
+        r.output(0) if hasattr(r, "output") else r for r in ov_model.get_results()
+    ]
+    logger.debug(
+        f"Folded {len(folded_indices)} lifted module parameter/buffer inputs into OpenVINO Constants."
+    )
+    return ov.Model(results, parameters_to_keep, ov_model.get_friendly_name()), folded_indices
+
+
 def reshape_model_inputs_to_static(
     ov_model: ov.Model,
     example_input_tuple: tuple,

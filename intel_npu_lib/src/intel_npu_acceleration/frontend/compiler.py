@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import io
 import logging
+import operator
 import os
 import platform
 import re
@@ -43,6 +44,7 @@ from .serialization import (
 )
 from .transformations import (
     apply_pre_post_processing,
+    fold_lifted_parameter_inputs,
     fold_scalar_parameter_inputs,
     freeze_inferred_reshape_dims,
     optimize_ov_model,
@@ -132,11 +134,43 @@ def _to_converted_inputs(example_input_tuple: tuple) -> tuple:
     return tuple(converted)
 
 
+_INPLACE_TO_FUNCTIONAL = {
+    operator.iadd: operator.add,
+    operator.isub: operator.sub,
+    operator.imul: operator.mul,
+    operator.itruediv: operator.truediv,
+}
+
+
+def _normalize_intermediate_inplace_ops(traced: torch.fx.GraphModule) -> None:
+    """Rewrite intermediate-only in-place ops (e.g. ResNet `out += identity`) to functional ops.
+
+    Only rewrites when the mutated LHS is an intermediate activation with no
+    other consumers, preserving semantics while avoiding unnecessary CPU splits.
+    """
+    changed = False
+    for node in traced.graph.nodes:
+        if node.op == "call_function" and node.target in _INPLACE_TO_FUNCTIONAL and node.args:
+            lhs = node.args[0]
+            if (
+                isinstance(lhs, torch.fx.Node)
+                and lhs.op not in ("placeholder", "get_attr")
+                and len(lhs.users) == 1
+            ):
+                node.target = _INPLACE_TO_FUNCTIONAL[node.target]
+                changed = True
+    if changed:
+        traced.recompile()
+
+
 def _trace_model(model: torch.nn.Module) -> torch.fx.GraphModule:
     """Trace a model to a GraphModule (passthrough if already traced)."""
     if isinstance(model, torch.fx.GraphModule):
+        _normalize_intermediate_inplace_ops(model)
         return model
-    return torch.fx.GraphModule(model, NPUTracer().trace(model))
+    traced = torch.fx.GraphModule(model, NPUTracer().trace(model))
+    _normalize_intermediate_inplace_ops(traced)
+    return traced
 
 
 def _sanitize_dynamo_inputs(example_input_tuple: tuple) -> tuple:
@@ -338,6 +372,9 @@ def _trace_and_convert_to_ov(
             ov_model, example_input_tuple, all_placeholder_names
         )
         freeze_inferred_reshape_dims(ov_model)
+        ov_model, _ = fold_lifted_parameter_inputs(
+            ov_model, example_input_tuple, all_placeholder_names
+        )
     stateful_modules = _collect_stateful_modules(model, traced)
     ov_model = transform_stateful_kv_cache(ov_model, stateful, stateful_modules)
     ov_model = optimize_ov_model(ov_model, precision=precision)
@@ -437,7 +474,13 @@ def _perf_mode(hint: str) -> Any:
     return ov_hints.PerformanceMode.LATENCY
 
 
-def _build_npu_config(performance_hint: str, num_streams: int, precision: str = "auto") -> dict:
+def _build_npu_config(
+    performance_hint: str,
+    num_streams: int,
+    precision: str = "auto",
+    op_count: int = 0,
+    has_quantized: bool = False,
+) -> dict:
     """Build the OpenVINO/NPU compile config with graceful fallback.
 
     Respects ``precision="fp32"`` (omits the FP16 inference hint instead of
@@ -447,10 +490,19 @@ def _build_npu_config(performance_hint: str, num_streams: int, precision: str = 
     use_fp16 = str(precision).lower() not in ("fp32", "f32")
     streams = num_streams if performance_hint in ("THROUGHPUT", "CUMULATIVE_THROUGHPUT") else None
     l0_props = _live_l0_props()
+    # Deep/dense float graphs (e.g. DenseNet-121) can hang >120s in vpux-compiler
+    # under optimization-level=2 and NPU_QDQ_OPTIMIZATION_AGGRESSIVE=YES.
+    if op_count > 150:
+        if "NPU_COMPILATION_MODE_PARAMS" in l0_props:
+            l0_props["NPU_COMPILATION_MODE_PARAMS"] = "optimization-level=1"
+        if not has_quantized:
+            l0_props.pop("NPU_QDQ_OPTIMIZATION", None)
+            l0_props.pop("NPU_QDQ_OPTIMIZATION_AGGRESSIVE", None)
     try:
         config = {
             ov_hints.performance_mode(): _perf_mode(performance_hint),
             ov_hints.model_priority(): ov_hints.Priority.HIGH,
+            ov_hints.execution_mode(): ov_hints.ExecutionMode.PERFORMANCE,
             **l0_props,
         }
         if use_fp16:
@@ -577,10 +629,21 @@ def _build_graph_cache_key(
         (tuple(t.shape), str(t.dtype)) if isinstance(t, torch.Tensor) else type(t).__name__
         for t in example_input_tuple
     ]
+    lifted_sig = (
+        tuple(
+            (i, id(t), None if t.is_inference() else t._version)
+            for i, (n, t) in enumerate(
+                zip((nd for nd in traced.graph.nodes if nd.op == "placeholder"), example_input_tuple, strict=False)
+            )
+            if ("_parameters_" in n.name or "_buffers_" in n.name) and isinstance(t, torch.Tensor)
+        )
+        if not torch.is_grad_enabled()
+        else ()
+    )
     key_raw = (
         f"graph-cache-v2_{traced.graph}_{input_meta}_{preprocess_config}_{stateful}_"
         f"{performance_hint}_{num_streams}_{precision}_{clone_outputs}_"
-        f"weights={_model_state_fingerprint(model)}_"
+        f"weights={_model_state_fingerprint(model)}_lifted={lifted_sig}_"
         f"torch={torch.__version__}_openvino={ov.__version__}_"
         f"platform={platform.platform()}"
     )
@@ -665,7 +728,14 @@ def _compile_and_cache_ov(
         config: dict[str, Any] = {}
     else:
         target_device = "NPU"
-        config = _build_npu_config(performance_hint, num_streams, precision)
+        op_count = len(ov_model.get_ops()) if hasattr(ov_model, "get_ops") else 0
+        has_quantized = any(
+            getattr(p, "dtype", None) in (torch.int8, torch.uint8)
+            for p in model.parameters()
+        ) if hasattr(model, "parameters") else False
+        config = _build_npu_config(
+            performance_hint, num_streams, precision, op_count=op_count, has_quantized=has_quantized
+        )
 
     logger.info(f"Compiling model for {target_device}...")
     compiled = _compile_with_ladder(
@@ -680,6 +750,18 @@ def _compile_and_cache_ov(
 
     _schedule_disk_cache_cleanup()
 
+    folded_guards = (
+        [
+            (i, weakref.ref(t), t._version)
+            for i, (pname, t) in enumerate(zip(all_placeholder_names, example_input_tuple, strict=False))
+            if ("_parameters_" in pname or "_buffers_" in pname)
+            and isinstance(t, torch.Tensor)
+            and not t.is_inference()
+            and t.device.type == "cpu"
+        ]
+        if not torch.is_grad_enabled()
+        else []
+    )
     return NPUGraphModule(
         compiled,
         input_names,
@@ -687,6 +769,8 @@ def _compile_and_cache_ov(
         num_streams,
         clone_outputs,
         all_placeholder_names=all_placeholder_names,
+        folded_guards=folded_guards,
+        fallback_module=traced,
     )
 
 

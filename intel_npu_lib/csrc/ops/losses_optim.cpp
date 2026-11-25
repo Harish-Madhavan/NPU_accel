@@ -184,9 +184,13 @@ static std::vector<torch::Tensor> npu_adam_step_impl(torch::Tensor param, torch:
                                                      double weight_decay, int64_t step,
                                                      bool decoupled_weight_decay) {
     const std::string op_name = decoupled_weight_decay ? "adamw_step" : "adam_step";
-    std::string extra = std::to_string(lr) + "_" + std::to_string(beta1) + "_" +
+    // Cache by tensor shapes/dtypes and static hyperparams (beta1, beta2, eps, weight_decay presence);
+    // step-varying bias corrections, lr, and decoupled decay factor are passed as 0-D scalar Parameters
+    // so the compiled NPU graph is reused across all training steps and lr schedules.
+    std::string extra = std::to_string(beta1) + "_" +
                         std::to_string(beta2) + "_" + std::to_string(eps) + "_" +
-                        std::to_string(weight_decay) + "_" + std::to_string(step);
+                        (decoupled_weight_decay ? "1_" : (std::to_string(weight_decay) + "_")) +
+                        (weight_decay != 0.0 ? "wd" : "nowd");
     std::string key = get_key(op_name, {param, grad, exp_avg, exp_avg_sq}, extra);
 
     auto arg_p = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(param), get_ov_shape(param));
@@ -195,6 +199,10 @@ static std::vector<torch::Tensor> npu_adam_step_impl(torch::Tensor param, torch:
     auto arg_v = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(exp_avg_sq), get_ov_shape(exp_avg_sq));
 
     auto elem_type = arg_p->get_element_type();
+    auto arg_inv_bc1 = std::make_shared<ov::opset1::Parameter>(elem_type, ov::Shape{});
+    auto arg_inv_bc2 = std::make_shared<ov::opset1::Parameter>(elem_type, ov::Shape{});
+    auto arg_lr = std::make_shared<ov::opset1::Parameter>(elem_type, ov::Shape{});
+    auto arg_factor = std::make_shared<ov::opset1::Parameter>(elem_type, ov::Shape{});
 
     // Coupled weight decay (Adam) folds weight_decay * param into effective_grad;
     // decoupled weight decay (AdamW) keeps pure gradient and decays param directly below.
@@ -221,14 +229,9 @@ static std::vector<torch::Tensor> npu_adam_step_impl(torch::Tensor param, torch:
         std::make_shared<ov::opset1::Multiply>(b2_inv, g_sq)
     );
 
-    // Bias corrections
-    float bias_correction1 = static_cast<float>(1.0 - std::pow(beta1, step));
-    float bias_correction2 = static_cast<float>(1.0 - std::pow(beta2, step));
-    auto bc1_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {bias_correction1});
-    auto bc2_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {bias_correction2});
-
-    auto m_hat = std::make_shared<ov::opset1::Divide>(new_m, bc1_c);
-    auto v_hat = std::make_shared<ov::opset1::Divide>(new_v, bc2_c);
+    // Bias corrections (passed dynamically via 0-D scalar inputs)
+    auto m_hat = std::make_shared<ov::opset1::Multiply>(new_m, arg_inv_bc1);
+    auto v_hat = std::make_shared<ov::opset1::Multiply>(new_v, arg_inv_bc2);
 
     // p_t = p_{t-1} - lr * (m_hat / (sqrt(v_hat) + eps))
     auto eps_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(eps)});
@@ -236,24 +239,33 @@ static std::vector<torch::Tensor> npu_adam_step_impl(torch::Tensor param, torch:
     auto denom = std::make_shared<ov::opset1::Add>(sqrt_v, eps_c);
     auto step_val = std::make_shared<ov::opset1::Divide>(m_hat, denom);
 
-    auto lr_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {static_cast<float>(lr)});
-    auto update = std::make_shared<ov::opset1::Multiply>(lr_c, step_val);
+    auto update = std::make_shared<ov::opset1::Multiply>(arg_lr, step_val);
 
     std::shared_ptr<ov::Node> base_p = arg_p;
+    ov::ParameterVector params = {arg_p, arg_g, arg_m, arg_v, arg_inv_bc1, arg_inv_bc2, arg_lr};
+
+    double inv_bc1 = 1.0 / (1.0 - std::pow(beta1, step));
+    double inv_bc2 = 1.0 / (1.0 - std::pow(beta2, step));
+    auto scalar_opts = param.options().device(torch::kCPU);
+    auto inv_bc1_t = torch::full({}, inv_bc1, scalar_opts);
+    auto inv_bc2_t = torch::full({}, inv_bc2, scalar_opts);
+    auto lr_t = torch::full({}, lr, scalar_opts);
+    std::vector<torch::Tensor> inputs = {param, grad, exp_avg, exp_avg_sq, inv_bc1_t, inv_bc2_t, lr_t};
+
     if (decoupled_weight_decay && weight_decay != 0.0) {
-        float factor = static_cast<float>(1.0 - lr * weight_decay);
-        auto factor_c = ov::opset1::Constant::create(elem_type, ov::Shape{}, {factor});
-        base_p = std::make_shared<ov::opset1::Multiply>(arg_p, factor_c);
+        base_p = std::make_shared<ov::opset1::Multiply>(arg_p, arg_factor);
+        params.push_back(arg_factor);
+        inputs.push_back(torch::full({}, 1.0 - lr * weight_decay, scalar_opts));
     }
     auto new_p = std::make_shared<ov::opset1::Subtract>(base_p, update);
 
     auto model = std::make_shared<ov::Model>(
         ov::OutputVector{new_p, new_m, new_v},
-        ov::ParameterVector{arg_p, arg_g, arg_m, arg_v}
+        params
     );
 
     // Execute single fused multi-output optimizer step on Level Zero NPU
-    return execute_multi_output_op(key, model, {param, grad, exp_avg, exp_avg_sq});
+    return execute_multi_output_op(key, model, inputs);
 }
 
 std::vector<torch::Tensor> npu_adam_step(torch::Tensor param, torch::Tensor grad,

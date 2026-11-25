@@ -30,6 +30,9 @@ _SUPPORTED_FUNCTIONS = {
     npu_func.identity, npu_func.dropout,
     torch.nn.functional.layer_norm, torch.nn.functional.conv2d, torch.nn.functional.max_pool2d,
     torch.nn.functional.avg_pool2d, torch.nn.functional.adaptive_avg_pool2d,
+    torch.nn.functional.conv1d, torch.nn.functional.max_pool1d,
+    torch.nn.functional.avg_pool1d, torch.nn.functional.adaptive_avg_pool1d,
+    torch.nn.functional.interpolate, torch.nn.functional.multi_head_attention_forward,
     torch.nn.functional.embedding, torch.nn.functional.dropout, torch.nn.functional.batch_norm,
     torch.nn.functional.mse_loss, torch.nn.functional.cross_entropy,
     torch.nn.functional.l1_loss, torch.nn.functional.binary_cross_entropy_with_logits,
@@ -133,7 +136,10 @@ _CANONICAL_FUNCTIONS = _build_canonical_set()
 
 _SUPPORTED_MODULES = {
     torch.nn.Linear, torch.nn.ReLU, torch.nn.GELU, torch.nn.SiLU, torch.nn.LayerNorm, torch.nn.Conv2d, torch.nn.MaxPool2d,
-    torch.nn.AvgPool2d, torch.nn.AdaptiveAvgPool2d, torch.nn.BatchNorm2d, torch.nn.Dropout, torch.nn.Embedding,
+    torch.nn.AvgPool2d, torch.nn.AdaptiveAvgPool2d, torch.nn.BatchNorm2d,
+    torch.nn.Conv1d, torch.nn.MaxPool1d, torch.nn.AvgPool1d, torch.nn.AdaptiveAvgPool1d, torch.nn.BatchNorm1d,
+    torch.nn.Upsample, torch.nn.MultiheadAttention,
+    torch.nn.Dropout, torch.nn.Embedding,
     torch.nn.Identity, torch.nn.Sigmoid, torch.nn.Tanh, torch.nn.ReLU6, torch.nn.LeakyReLU, torch.nn.Hardtanh,
     torch.nn.Hardsigmoid, torch.nn.Hardswish, torch.nn.MSELoss, torch.nn.CrossEntropyLoss,
     torch.nn.L1Loss, torch.nn.BCEWithLogitsLoss,
