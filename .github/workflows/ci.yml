@@ -51,11 +51,11 @@ jobs:
         shell: bash
     env:
       FORCE_CUDA: "0"
-      DISTUTILS_USE_SDK: ${{ runner.os == 'Windows' && '1' || '' }}
+      DISTUTILS_USE_SDK: ${{ matrix.os == 'windows-latest' && '1' || '' }}
       # CL / _CL_ are read directly by cl.exe (prepended / appended).
       # CXXFLAGS and CFLAGS are Unix conventions that MSVC ignores.
-      CL: ${{ runner.os == 'Windows' && '/std:c++20 /MP /DNOMINMAX /wd4251 /wd4244 /wd4267 /wd4275 /wd4018' || '' }}
-      _CL_: ${{ runner.os == 'Windows' && '/std:c++20 /DNOMINMAX' || '' }}
+      CL: ${{ matrix.os == 'windows-latest' && '/std:c++20 /MP /DNOMINMAX /wd4251 /wd4244 /wd4267 /wd4275 /wd4018' || '' }}
+      _CL_: ${{ matrix.os == 'windows-latest' && '/std:c++20 /DNOMINMAX' || '' }}
 
     steps:
       - name: Checkout repository
