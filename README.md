@@ -1,7 +1,5 @@
 # 🚀 Intel NPU Acceleration Library
 
-![Intel NPU Acceleration Banner](intel_npu_lib/docs/assets/banner.png)
-
 [![CI](https://github.com/Harish-Madhavan/NPU_accel/actions/workflows/ci.yml/badge.svg)](https://github.com/Harish-Madhavan/NPU_accel/actions/workflows/ci.yml)
 [![Intel](https://img.shields.io/badge/Intel-OpenVINO%202026%2B-blue)](https://github.com/openvinotoolkit/openvino)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-red)](https://pytorch.org/)
