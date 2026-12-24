@@ -88,6 +88,7 @@ def scaled_dot_product_attention(
             attn_mask=attn_mask,
             dropout_p=dropout_p,
             is_causal=is_causal,
+            scale=None if scale <= 0 else scale,
         )
     return _C.npu_scaled_dot_product_attention(
         query, key, value, _or_empty(attn_mask, query.dtype), dropout_p, is_causal, scale
@@ -224,7 +225,7 @@ def max_pool2d(
     dilation=1,
     ceil_mode: bool = False,
 ) -> torch.Tensor:
-    if _C is None or isinstance(input, torch.fx.Proxy):
+    if _C is None or _is_proxy(input):
         return torch.nn.functional.max_pool2d(
             input,
             kernel_size,
@@ -234,10 +235,12 @@ def max_pool2d(
             ceil_mode=ceil_mode,
         )
 
+    k_pair = _to_pair(kernel_size)
+    s_pair = k_pair if stride is None else _to_pair(stride)
     return _C.npu_max_pool2d(
         input,
-        _to_pair(kernel_size),
-        _to_pair(stride),
+        k_pair,
+        s_pair,
         _to_pair(padding),
         _to_pair(dilation),
         ceil_mode,
@@ -400,12 +403,20 @@ def cross_entropy_loss_backward(
     sm = torch.softmax(pred, dim=-1)
     if target.dim() == pred.dim():
         target_prob = target
+        grad = sm - target_prob
+        valid_count = max(target.numel() // max(pred.shape[-1], 1), 1)
     else:
-        target_prob = torch.zeros_like(pred).scatter_(-1, target.unsqueeze(-1), 1.0)
-    grad = sm - target_prob
+        valid = target != -100
+        safe_target = target.clamp(min=0)
+        target_prob = torch.zeros_like(pred).scatter_(
+            -1, safe_target.unsqueeze(-1), valid.unsqueeze(-1).to(pred.dtype)
+        )
+        grad = (sm - target_prob) * valid.unsqueeze(-1).to(pred.dtype)
+        valid_count = max(int(valid.sum().item()), 1)
     if reduction == "mean":
-        batch_size = pred.shape[0] if pred.dim() > 1 else 1
-        grad = grad / batch_size
+        grad = grad / valid_count
+    if reduction == "none" and grad_output.dim() < grad.dim():
+        grad_output = grad_output.unsqueeze(-1)
     return grad * grad_output
 
 

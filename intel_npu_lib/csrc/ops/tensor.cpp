@@ -165,7 +165,7 @@ torch::Tensor npu_embedding_backward(torch::Tensor grad_output, torch::Tensor in
     std::string key = get_key("embedding_backward", {go_flat, idx_flat}, std::to_string(num_embeddings));
     ov::element::Type go_type = torch_dtype_to_ov(go_flat);
     auto arg_go = std::make_shared<ov::opset1::Parameter>(go_type, get_ov_shape(go_flat));
-    auto arg_idx = std::make_shared<ov::opset1::Parameter>(ov::element::i64, get_ov_shape(idx_flat));
+    auto arg_idx = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(idx_flat), get_ov_shape(idx_flat));
 
     auto depth = i64_scalar(num_embeddings);
     auto on = ov::opset1::Constant::create(go_type, ov::Shape{}, {1.0f});

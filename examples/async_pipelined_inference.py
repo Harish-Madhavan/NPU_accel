@@ -94,7 +94,7 @@ def main():
     print(f"\n[Step 3] Running Asynchronous Pipelined Inference across {args.streams} NPU Hardware Streams...")
     with torch.no_grad():
         t_async_start = time.perf_counter()
-        async_results = npu_model.batch_infer([(inp,) for inp in input_batches])
+        _ = npu_model.batch_infer([(inp,) for inp in input_batches])
         t_async_total = time.perf_counter() - t_async_start
 
     async_throughput = (args.batch_count * args.batch_size) / t_async_total

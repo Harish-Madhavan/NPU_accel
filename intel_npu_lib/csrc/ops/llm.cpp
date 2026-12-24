@@ -20,8 +20,8 @@ torch::Tensor npu_update_kv_cache(torch::Tensor cache, torch::Tensor new_kv,
     ov::Shape pos_shape = get_ov_shape(position);
 
     auto arg_cache = std::make_shared<ov::opset1::Parameter>(ov_type, cache_shape);
-    auto arg_new_kv = std::make_shared<ov::opset1::Parameter>(ov_type, new_kv_shape);
-    auto arg_pos = std::make_shared<ov::opset1::Parameter>(ov::element::i64, pos_shape);
+    auto arg_new_kv = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(new_kv), new_kv_shape);
+    auto arg_pos = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(position), pos_shape);
 
     int64_t seq_len = new_kv.size(1);
 
@@ -59,10 +59,9 @@ torch::Tensor npu_rotary_embedding(torch::Tensor x, torch::Tensor cos, torch::Te
     sin = sin.contiguous();
 
     std::string key = get_key("rotary_embedding", {x, cos, sin});
-    auto ov_type = torch_dtype_to_ov(x);
-    auto arg_x = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(x));
-    auto arg_cos = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(cos));
-    auto arg_sin = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(sin));
+    auto arg_x = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(x), get_ov_shape(x));
+    auto arg_cos = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(cos), get_ov_shape(cos));
+    auto arg_sin = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(sin), get_ov_shape(sin));
 
     int64_t last_dim = x.size(-1);
     int64_t half_dim = last_dim / 2;

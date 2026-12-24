@@ -220,24 +220,26 @@ bool NPUBackend::hasCachedModel(const std::string& key) {
 ov::CompiledModel NPUBackend::getOrCompileModel(const std::string& key,
                                                 std::shared_ptr<ov::Model> model) {
     // --- Fast path: cache hit (holds lock only for the lookup) ---
+    std::string eager_device;
+    ov::hint::PerformanceMode perf_hint;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_model_cache.find(key);
         if (it != m_model_cache.end()) {
-            m_access_order.erase(it->second.list_it);
-            m_access_order.push_front(key);
-            it->second.list_it = m_access_order.begin();
+            m_access_order.splice(m_access_order.begin(), m_access_order, it->second.list_it);
             return it->second.compiled_model;
         }
+        eager_device = m_eager_device;
+        perf_hint = m_performance_hint;
     }
 
     // --- Slow path: compile outside the mutex (can take 30-40 s) ---
     if (!model) throw std::runtime_error("Model pointer is null but key not in cache: " + key);
 
     ov::CompiledModel compiled;
-    if (m_eager_device == "NPU") {
+    if (eager_device == "NPU") {
         ov::AnyMap compile_props = {
-            {ov::hint::performance_mode.name(), m_performance_hint},
+            {ov::hint::performance_mode.name(), perf_hint},
             {ov::hint::inference_precision.name(), ov::element::f16},
         };
 
@@ -271,15 +273,15 @@ ov::CompiledModel NPUBackend::getOrCompileModel(const std::string& key,
             if (m_has_context) {
                 compiled = m_core->compile_model(model, m_context, compile_props);
             } else {
-                compiled = m_core->compile_model(model, m_eager_device, compile_props);
+                compiled = m_core->compile_model(model, eager_device, compile_props);
             }
         } catch (const std::exception& e) {
             std::cerr << "[Intel NPU] Compile with hints failed (" << e.what()
                       << "), retrying bare." << std::endl;
-            compiled = m_core->compile_model(model, m_eager_device);
+            compiled = m_core->compile_model(model, eager_device);
         }
     } else {
-        compiled = m_core->compile_model(model, m_eager_device);
+        compiled = m_core->compile_model(model, eager_device);
     }
 
     // --- Insert under lock (double-check: another thread may have compiled) ---
@@ -293,7 +295,9 @@ ov::CompiledModel NPUBackend::getOrCompileModel(const std::string& key,
         if (m_model_cache.size() >= m_max_cache_size) {
             m_model_cache.erase(m_access_order.back());
             m_access_order.pop_back();
-            m_cache_version.fetch_add(1, std::memory_order_relaxed);
+            // Do not bump m_cache_version on single LRU eviction: thread-local
+            // InferRequest caches are independently bounded by kMaxThreadLocalRequests
+            // and keep valid refcounted handles, avoiding cross-thread thrashing.
         }
         m_access_order.push_front(key);
         m_model_cache[key] = {compiled, m_access_order.begin()};
@@ -325,9 +329,7 @@ ov::InferRequest NPUBackend::getOrCachedInferRequest(const std::string& key) {
 
     auto tl_it = tl_requests.find(key);
     if (tl_it != tl_requests.end()) {
-        tl_request_order.erase(tl_order_iters[key]);
-        tl_request_order.push_front(key);
-        tl_order_iters[key] = tl_request_order.begin();
+        tl_request_order.splice(tl_request_order.begin(), tl_request_order, tl_order_iters[key]);
         return tl_it->second;  // Hot path: already have a request for this thread.
     }
 

@@ -227,6 +227,8 @@ class NPULayerNorm(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, input, normalized_shape, weight=None, bias=None, eps=1e-5):
+        if isinstance(normalized_shape, int):
+            normalized_shape = (normalized_shape,)
         out = F_npu.layer_norm(input, normalized_shape, weight, bias, eps)
 
         rank = input.dim()
@@ -363,6 +365,8 @@ class NPUPow(torch.autograd.Function):
         else:
             exponent = torch.full((), ctx.exponent, dtype=a.dtype, device=a.device)
             needs_b = False
+        ctx.a_shape = a.shape
+        ctx.exp_shape = exponent.shape if isinstance(exponent, torch.Tensor) else a.shape
         grad_a, grad_b = F_npu.pow_backward(
             grad_output,
             a,
@@ -370,6 +374,8 @@ class NPUPow(torch.autograd.Function):
             needs_a_grad=ctx.needs_input_grad[0],
             needs_exponent_grad=needs_b,
         )
+        grad_a = _unbroadcast(grad_a, ctx.a_shape) if grad_a is not None else None
+        grad_b = _unbroadcast(grad_b, ctx.exp_shape) if grad_b is not None else None
         return grad_a, grad_b
 
 
@@ -379,13 +385,15 @@ class NPUWhere(torch.autograd.Function):
     @staticmethod
     def forward(ctx, condition, a, b):
         ctx.save_for_backward(condition)
+        ctx.a_shape = a.shape
+        ctx.b_shape = b.shape
         return F_npu.where(condition, a, b)
 
     @staticmethod
     def backward(ctx, grad_output):
         (condition,) = ctx.saved_tensors
         grad_a, grad_b = F_npu.where_backward(grad_output, condition)
-        return None, grad_a, grad_b
+        return None, _unbroadcast(grad_a, ctx.a_shape), _unbroadcast(grad_b, ctx.b_shape)
 
 
 class NPUTriu(torch.autograd.Function):
@@ -650,8 +658,9 @@ def _make_loss_function(
         @staticmethod
         def backward(ctx, grad_output):
             pred, target = ctx.saved_tensors
-            grad_pred = backward_fn(grad_output, pred, target, reduction=ctx.reduction)
-            grad_target = -grad_pred if diff_target else None
+            raw_grad_pred = backward_fn(grad_output, pred, target, reduction=ctx.reduction)
+            grad_pred = _unbroadcast(raw_grad_pred, pred.shape)
+            grad_target = _unbroadcast(-raw_grad_pred, target.shape) if diff_target else None
             return grad_pred, grad_target, None
 
     _NPULossFunction.__name__ = name

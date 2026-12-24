@@ -210,18 +210,32 @@ def _dequantized_linears(traced: torch.fx.GraphModule) -> Iterator[dict]:
                 if weight.data.dtype == torch.int8:
                     quantized_weights[submod] = weight.data
                     scale = getattr(submod, "weight_scale", 1.0)
-                    submod.weight.data = weight.data.float() * scale
+                    w_f = weight.data.float()
+                    if isinstance(scale, torch.Tensor) and scale.ndim == 3:
+                        out_f, in_f = w_f.shape
+                        w_f = (w_f.reshape(out_f, scale.shape[1], -1) * scale).reshape(out_f, in_f)
+                    else:
+                        w_f = w_f * scale
+                    submod.weight.data = w_f
                 elif weight.data.dtype == torch.uint8:
                     quantized_weights[submod] = weight.data
                     scale = getattr(submod, "weight_scale", 1.0)
                     zp = getattr(submod, "weight_zero_point", 0.0)
                     w_unpacked = unpack_int4_packed(weight.data)
                     zp_val = zp.float() if isinstance(zp, torch.Tensor) else float(zp)
-                    submod.weight.data = (w_unpacked - zp_val) * scale
+                    if isinstance(scale, torch.Tensor) and scale.ndim == 3:
+                        out_f, in_f = w_unpacked.shape
+                        w_f = ((w_unpacked.reshape(out_f, scale.shape[1], -1) - zp_val) * scale).reshape(out_f, in_f)
+                    else:
+                        w_f = (w_unpacked - zp_val) * scale
+                    submod.weight.data = w_f
         yield quantized_weights
     finally:
         for submod, w_data in quantized_weights.items():
             submod.weight.data = w_data
+
+
+_BF16_DOWNCAST_WARNED = False
 
 
 @contextlib.contextmanager
@@ -232,6 +246,7 @@ def _bfloat16_as_fp16(traced: torch.fx.GraphModule, model: torch.nn.Module) -> I
     converting bfloat16 graphs to float16 lets bfloat16 PyTorch models run
     natively on NPU without crashing.
     """
+    global _BF16_DOWNCAST_WARNED
     saved: list[tuple[Any, torch.Tensor]] = []
     seen: set[int] = set()
     try:
@@ -251,6 +266,12 @@ def _bfloat16_as_fp16(traced: torch.fx.GraphModule, model: torch.nn.Module) -> I
                         if buf.data.dtype == torch.bfloat16:
                             saved.append((buf, buf.data))
                             buf.data = buf.data.to(torch.float16)
+        if saved and not _BF16_DOWNCAST_WARNED:
+            _BF16_DOWNCAST_WARNED = True
+            logger.warning(
+                "Downcasting bfloat16 tensors to float16 for Intel NPU compilation; "
+                "values outside FP16 range (+/-65504) may overflow."
+            )
         yield
     finally:
         for obj, orig_data in saved:
@@ -325,7 +346,7 @@ def _model_state_fingerprint(model: torch.nn.Module) -> str:
         digest.update(repr(tuple(tensor.shape)).encode())
         try:
             raw = tensor.int_repr() if tensor.is_quantized else tensor.view(torch.uint8)
-            digest.update(raw.numpy().tobytes())
+            digest.update(memoryview(raw.numpy()))
             if tensor.is_quantized:
                 digest.update(str(tensor.qscheme()).encode())
                 digest.update(repr(tensor.q_scale() if tensor.qscheme() in (torch.per_tensor_affine, torch.per_tensor_symmetric) else tensor.q_per_channel_scales().tolist()).encode())
@@ -423,6 +444,7 @@ def _convert_to_ov_model(model: torch.nn.Module, converted_inputs: tuple) -> Any
 # Keys rejected by the driver at compile time are dropped adaptively (see
 # _compile_with_ladder) and remembered for the rest of the session.
 _NPU_L0_PROPS: dict[str, str] = {
+    "NPU_USE_SDA": "YES",
     "NPU_TURBO": "YES",
     "NPU_TILES": "2",
     "NPU_DISABLE_IDLE_MEMORY_PRUNING": "YES",
@@ -492,7 +514,7 @@ def _build_npu_config(
     l0_props = _live_l0_props()
     # Deep/dense float graphs (e.g. DenseNet-121) can hang >120s in vpux-compiler
     # under optimization-level=2 and NPU_QDQ_OPTIMIZATION_AGGRESSIVE=YES.
-    if op_count > 150:
+    if op_count > npu_config.large_graph_op_threshold:
         if "NPU_COMPILATION_MODE_PARAMS" in l0_props:
             l0_props["NPU_COMPILATION_MODE_PARAMS"] = "optimization-level=1"
         if not has_quantized:
@@ -567,6 +589,8 @@ def _compile_with_ladder(
     num_streams: int,
     precision: str,
     config: dict,
+    op_count: int = 0,
+    has_quantized: bool = False,
 ) -> Any:
     """Compile with an adaptive fallback ladder.
 
@@ -586,7 +610,9 @@ def _compile_with_ladder(
             dropped = _remember_dropped_key(e)
             if dropped is None:
                 break
-            current = _build_npu_config(performance_hint, num_streams, precision)
+            current = _build_npu_config(
+                performance_hint, num_streams, precision, op_count=op_count, has_quantized=has_quantized
+            )
             logger.warning(f"NPU compile rejected key '{dropped}'; retrying without it.")
     else:
         raise NPUCompilationError("NPU compile failed after exhausting adaptive config retries.")
@@ -671,6 +697,8 @@ def _lookup_graph_cache(
             num_streams,
             clone_outputs,
             all_placeholder_names=all_placeholder_names,
+            folded_guards=compiled_entry.get("folded_guards"),
+            fallback_module=compiled_entry.get("fallback_module"),
         )
 
 
@@ -739,17 +767,18 @@ def _compile_and_cache_ov(
 
     logger.debug(f"Compiling model for {target_device}...")
     compiled = _compile_with_ladder(
-        core, ov_model, target_device, performance_hint, num_streams, precision, config
+        core,
+        ov_model,
+        target_device,
+        performance_hint,
+        num_streams,
+        precision,
+        config,
+        op_count=op_count if target_device == "NPU" else 0,
+        has_quantized=has_quantized if target_device == "NPU" else False,
     )
 
     input_names = [p.any_name for p in ov_model.inputs]
-    with _GRAPH_CACHE_LOCK:
-        if len(_GRAPH_CACHE) >= _MAX_GRAPH_CACHE_SIZE:
-            _GRAPH_CACHE.popitem(last=False)
-        _GRAPH_CACHE[key] = {"model": compiled, "input_names": input_names}
-
-    _schedule_disk_cache_cleanup()
-
     folded_guards = (
         [
             (i, weakref.ref(t), t._version)
@@ -762,6 +791,17 @@ def _compile_and_cache_ov(
         if not torch.is_grad_enabled()
         else []
     )
+    with _GRAPH_CACHE_LOCK:
+        if len(_GRAPH_CACHE) >= _MAX_GRAPH_CACHE_SIZE:
+            _GRAPH_CACHE.popitem(last=False)
+        _GRAPH_CACHE[key] = {
+            "model": compiled,
+            "input_names": input_names,
+            "folded_guards": folded_guards,
+            "fallback_module": traced,
+        }
+
+    _schedule_disk_cache_cleanup()
     return NPUGraphModule(
         compiled,
         input_names,

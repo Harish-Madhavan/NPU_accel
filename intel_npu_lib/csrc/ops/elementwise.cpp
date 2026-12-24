@@ -70,7 +70,7 @@ torch::Tensor npu_pow(torch::Tensor a, torch::Tensor exponent) {
 
 torch::Tensor npu_clamp(torch::Tensor a, double min_val, double max_val) {
     std::string key =
-        get_key("clamp", {a}, std::to_string(min_val) + "_" + std::to_string(max_val));
+        get_key("clamp", {a}, format_double(min_val) + "_" + format_double(max_val));
     auto arg_a = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(a), get_ov_shape(a));
     auto op = std::make_shared<ov::opset1::Clamp>(arg_a, min_val, max_val);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, ov::ParameterVector{arg_a});
@@ -78,7 +78,7 @@ torch::Tensor npu_clamp(torch::Tensor a, double min_val, double max_val) {
 }
 
 torch::Tensor npu_where(torch::Tensor condition, torch::Tensor a, torch::Tensor b) {
-    std::string key = get_key("where", {a, b});
+    std::string key = get_key("where", {condition, a, b});
     auto arg_c =
         std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(condition), get_ov_shape(condition));
     auto arg_a = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(a), get_ov_shape(a));
@@ -132,7 +132,7 @@ torch::Tensor npu_pow_backward(torch::Tensor grad_output, torch::Tensor a, torch
 torch::Tensor npu_clamp_backward(torch::Tensor grad_output, torch::Tensor input, double min_val,
                                  double max_val) {
     std::string key = get_key("clamp_backward", {grad_output, input},
-                              std::to_string(min_val) + "_" + std::to_string(max_val));
+                              format_double(min_val) + "_" + format_double(max_val));
     auto arg_g =
         std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(grad_output), get_ov_shape(grad_output));
     auto arg_x =

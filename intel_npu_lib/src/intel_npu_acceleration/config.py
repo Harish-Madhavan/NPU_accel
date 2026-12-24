@@ -38,6 +38,7 @@ class NPUConfig:
     # Execution thresholds
     leased_buffer_threshold_elements: int = field(default_factory=lambda: _env_int("NPU_LEASED_BUFFER_THRESHOLD", 100_000))
     copy_threshold_elements: int = field(default_factory=lambda: _env_int("NPU_COPY_THRESHOLD", 2_000_000))
+    large_graph_op_threshold: int = field(default_factory=lambda: _env_int("NPU_LARGE_GRAPH_OP_THRESHOLD", 150))
 
     # Dynamic bucketing
     default_bucket_sizes: list[int] = field(default_factory=lambda: [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096])

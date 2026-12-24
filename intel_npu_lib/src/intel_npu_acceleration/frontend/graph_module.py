@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 import weakref
+from collections import deque
 from typing import Any
 
 import numpy as np
@@ -90,6 +91,7 @@ class NPUGraphModule(torch.nn.Module):
         self.request_idx = 0
         self._lock = threading.Lock()
         self._request_condition = threading.Condition(self._lock)
+        self._waiting_count = 0
         # Per-request locks: the global lock only protects round-robin index
         # assignment; each InferRequest has its own lock so multi-stream
         # forwards run truly in parallel instead of serializing on one lock.
@@ -187,6 +189,7 @@ class NPUGraphModule(torch.nn.Module):
                     self.output_pools.append(None)
             else:
                 self.output_info.append((False, None, None))
+                self.output_is_bool.append(ov_out.get_element_type() == ov.Type.boolean)
                 self.output_pools.append(None)
 
         self.has_output_pools = any(p is not None for p in self.output_pools)
@@ -225,7 +228,7 @@ class NPUGraphModule(torch.nn.Module):
         self._last_bound_copy: list[list[tuple[weakref.ref[torch.Tensor], int] | None]] = [
             [None] * num_inputs for _ in range(self.num_streams)
         ]
-        self._last_bound_shared: list[list[tuple[torch.Tensor, int, Any] | None]] = [
+        self._last_bound_shared: list[list[tuple[weakref.ref[torch.Tensor], int, Any] | None]] = [
             [None] * num_inputs for _ in range(self.num_streams)
         ]
         self._fast_inputs: list[list[tuple[int, torch.Tensor, torch.dtype, tuple[int, ...]]] | None] = []
@@ -291,12 +294,46 @@ class NPUGraphModule(torch.nn.Module):
                         "All NPU inference streams are busy; wait for an outstanding "
                         "async handle before submitting another inference."
                     )
-                self._request_condition.wait()
+                self._waiting_count += 1
+                try:
+                    self._request_condition.wait()
+                finally:
+                    self._waiting_count -= 1
 
     def _release_request(self, idx: int) -> None:
         with self._request_condition:
             self._request_busy[idx] = False
-            self._request_condition.notify()
+            if self._waiting_count > 0:
+                self._request_condition.notify()
+
+    @staticmethod
+    def _match_scalar_shape(np_view: np.ndarray, target_shape: tuple[int, ...] | list[int]) -> np.ndarray:
+        """Align 0-D scalars with 1-element 1-D shapes when OpenVINO expects the other."""
+        if np_view.ndim == 0 and len(target_shape) == 1 and target_shape[0] == 1:
+            return np_view.reshape(1)
+        if np_view.ndim == 1 and np_view.shape[0] == 1 and len(target_shape) == 0:
+            return np_view.reshape(())
+        return np_view
+
+    def _release_leased_buffers(self, leased: list[torch.Tensor | None] | None) -> None:
+        if leased is None:
+            return
+        for j, buf in enumerate(leased):
+            pool = self.output_pools[j]
+            if buf is not None and pool is not None:
+                pool.release(id(buf), buf)
+
+    def _run_sync_request(self, req: Any, idx: int, args: tuple[Any, ...]) -> Any:
+        leased = None
+        try:
+            self._bind_inputs(req, idx, args)
+            leased = self._lease_outputs(req, idx)
+            req.infer()
+            outputs = self._collect_outputs(req, leased, idx)
+            return outputs[0] if len(outputs) == 1 else tuple(outputs)
+        except Exception:
+            self._release_leased_buffers(leased)
+            raise
 
     def _bind_inputs(
         self,
@@ -379,10 +416,7 @@ class NPUGraphModule(torch.nn.Module):
                     keep_alive_out.append(keep_obj)
                 ov_tensor = input_tensors[i]
                 if np_view.shape != ov_tensor.shape:
-                    if np_view.ndim == 0 and len(ov_tensor.shape) == 1:
-                        np_view = np_view.reshape(1)
-                    elif np_view.ndim == 1 and np_view.shape[0] == 1 and len(ov_tensor.shape) == 0:
-                        np_view = np_view.reshape(())
+                    np_view = self._match_scalar_shape(np_view, ov_tensor.shape)
                 np.copyto(ov_tensor.data, np_view)
             else:
                 last_copy[i] = None
@@ -390,7 +424,7 @@ class NPUGraphModule(torch.nn.Module):
                     prev_shared = last_shared[i]
                     if (
                         prev_shared is not None
-                        and prev_shared[0] is val
+                        and prev_shared[0]() is val
                         and prev_shared[1] == val._version
                     ):
                         if keep_alive_out is not None:
@@ -404,14 +438,11 @@ class NPUGraphModule(torch.nn.Module):
                     infer_request.set_input_tensor(i, ov_tensor)
                 except RuntimeError:
                     expected_shape = list(self.compiled_model.inputs[i].get_partial_shape().get_shape())
-                    if np_view.ndim == 0 and expected_shape == [1]:
-                        np_view = np_view.reshape(1)
-                    elif np_view.ndim == 1 and np_view.shape[0] == 1 and expected_shape == []:
-                        np_view = np_view.reshape(())
+                    np_view = self._match_scalar_shape(np_view, expected_shape)
                     ov_tensor = ov.Tensor(np_view, shared_memory=True)
                     infer_request.set_input_tensor(i, ov_tensor)
                 if is_tensor and keep_obj is val and not val.is_inference():
-                    last_shared[i] = (val, val._version, ov_tensor)
+                    last_shared[i] = (weakref.ref(val), val._version, ov_tensor)
                 else:
                     last_shared[i] = None
 
@@ -513,57 +544,34 @@ class NPUGraphModule(torch.nn.Module):
                     if self._fallback_module is not None:
                         return self._fallback_module(*args)
                     raise RuntimeError("Folded parameter mutated in-place without fallback module.")
-        if self.num_streams == 1:
-            req = self.infer_requests[0]
-            with self._request_locks[0]:
-                if not self._request_busy[0]:
-                    leased = None
-                    try:
-                        self._bind_inputs(req, 0, args)
-                        leased = self._lease_outputs(req, 0)
-                        req.infer()
-                        outputs = self._collect_outputs(req, leased, 0)
-                        return outputs[0] if len(outputs) == 1 else tuple(outputs)
-                    except Exception:
-                        if leased is not None:
-                            for j, buf in enumerate(leased):
-                                pool = self.output_pools[j]
-                                if buf is not None and pool is not None:
-                                    pool.release(id(buf), buf)
-                        raise
         idx, req = self._reserve_request(wait=True)
         with self._request_locks[idx]:
-            leased = None
             try:
-                self._bind_inputs(req, idx, args)
-                leased = self._lease_outputs(req, idx)
-                req.infer()
-                outputs = self._collect_outputs(req, leased, idx)
-                return outputs[0] if len(outputs) == 1 else tuple(outputs)
-            except Exception:
-                if leased is not None:
-                    for j, buf in enumerate(leased):
-                        pool = self.output_pools[j]
-                        if buf is not None and pool is not None:
-                            pool.release(id(buf), buf)
-                raise
+                return self._run_sync_request(req, idx, args)
             finally:
                 self._release_request(idx)
 
     def infer_direct(self, *args: Any) -> Any:
         """Fast-path direct execution for high-frequency loops (e.g. SLM decoding).
 
-        Bypasses output leasing pool management, weakref finalizers, and thread locks.
+        Bypasses output leasing pool management and weakref finalizers.
         Directly writes inputs into hardware input views, calls `infer()`, and returns
         the pre-bound underlying output tensor view.
         """
-        req = self.infer_requests[0]
-        self._bind_inputs(req, 0, args)
-        req.infer()
-        if self.output_torch_views and self.output_torch_views[0] and self.output_torch_views[0][0] is not None:
-            out_views = self.output_torch_views[0]
-            return out_views[0] if self.num_outputs == 1 else out_views
-        return self.forward(*args)
+        with self._request_locks[0]:
+            req = self.infer_requests[0]
+            self._bind_inputs(req, 0, args)
+            req.infer()
+            if (
+                self.output_torch_views
+                and self.output_torch_views[0]
+                and self.output_torch_views[0][0] is not None
+                and not any(self.output_is_bool)
+            ):
+                out_views = self.output_torch_views[0]
+                return out_views[0] if self.num_outputs == 1 else tuple(out_views)
+            res = self._collect_outputs(req, None, 0)
+            return res[0] if self.num_outputs == 1 else tuple(res)
 
     def infer_direct_async(self, *args: Any) -> None:
         """Asynchronously dispatch execution on stream 0 directly without lock contention."""
@@ -575,10 +583,16 @@ class NPUGraphModule(torch.nn.Module):
         """Wait for stream 0 direct execution and return pre-bound output view."""
         req = self.infer_requests[0]
         req.wait()
-        if self.output_torch_views and self.output_torch_views[0] and self.output_torch_views[0][0] is not None:
+        if (
+            self.output_torch_views
+            and self.output_torch_views[0]
+            and self.output_torch_views[0][0] is not None
+            and not any(self.output_is_bool)
+        ):
             out_views = self.output_torch_views[0]
-            return out_views[0] if self.num_outputs == 1 else out_views
-        return self._collect_outputs(req, None, 0)
+            return out_views[0] if self.num_outputs == 1 else tuple(out_views)
+        res = self._collect_outputs(req, None, 0)
+        return res[0] if self.num_outputs == 1 else tuple(res)
 
     def infer_async(self, *args: Any) -> int:
         """Start an asynchronous inference request. Returns request index handle."""
@@ -593,11 +607,7 @@ class NPUGraphModule(torch.nn.Module):
                 req.start_async()
             except Exception:
                 self._active_inputs[idx] = None
-                if leased is not None:
-                    for j, buf in enumerate(leased):
-                        pool = self.output_pools[j]
-                        if buf is not None and pool is not None:
-                            pool.release(id(buf), buf)
+                self._release_leased_buffers(leased)
                 self._release_request(idx)
                 raise
             return idx
@@ -616,11 +626,7 @@ class NPUGraphModule(torch.nn.Module):
                 outputs = self._collect_outputs(req, leased, handle)
                 return outputs[0] if len(outputs) == 1 else tuple(outputs)
             except Exception:
-                if leased is not None:
-                    for j, buf in enumerate(leased):
-                        pool = self.output_pools[j]
-                        if buf is not None and pool is not None:
-                            pool.release(id(buf), buf)
+                self._release_leased_buffers(leased)
                 raise
             finally:
                 self._active_inputs[handle] = None
@@ -634,11 +640,11 @@ class NPUGraphModule(torch.nn.Module):
         if not inputs_list:
             return []
         results: list[Any] = [None] * len(inputs_list)
-        active: list[tuple[int, NPUAsyncFuture]] = []
+        active: deque[tuple[int, NPUAsyncFuture]] = deque()
         for i, entry in enumerate(inputs_list):
             args = entry if isinstance(entry, tuple) else (entry,)
             while len(active) >= self.num_streams:
-                idx, fut = active.pop(0)
+                idx, fut = active.popleft()
                 results[idx] = fut.result()
             active.append((i, self.submit(*args)))
         for idx, fut in active:

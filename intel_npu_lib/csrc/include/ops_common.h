@@ -18,6 +18,7 @@ torch::Dtype ov_dtype_to_torch(ov::element::Type ov_type);
 torch::Tensor ensure_contiguous(const torch::Tensor& t);
 ov::Shape get_ov_shape(const torch::Tensor& t);
 std::string format_int_list(const std::string& prefix, const std::vector<int64_t>& vec);
+std::string format_double(double v);
 std::string get_shape_str(const torch::Tensor& t);
 std::string get_key(const std::string& op_name, const std::vector<torch::Tensor>& inputs,
                     const std::string& extra_args = "");
@@ -25,6 +26,12 @@ std::string get_key(const std::string& op_name, const std::vector<torch::Tensor>
 std::shared_ptr<ov::Node> i64_const(const std::vector<int64_t>& vals);
 std::shared_ptr<ov::Node> i64_scalar(int64_t v);
 torch::Tensor mul_scalar(const torch::Tensor& t, double value);
+
+std::vector<torch::Tensor> execute_multi_output_op_with_full_key(
+    const std::string& key,
+    const std::string& full_key,
+    std::shared_ptr<ov::Model> model,
+    const std::vector<torch::Tensor>& inputs);
 
 std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
                                                    std::shared_ptr<ov::Model> model,
@@ -40,7 +47,7 @@ std::vector<torch::Tensor> execute_multi_output_op_lazy(const std::string& key,
     auto& backend = NPUBackend::getInstance();
     const std::string full_key = key + "_" + backend.getCompileConfigKey();
     std::shared_ptr<ov::Model> model = backend.hasCachedModel(full_key) ? nullptr : build_model();
-    return execute_multi_output_op(key, std::move(model), inputs);
+    return execute_multi_output_op_with_full_key(key, full_key, std::move(model), inputs);
 }
 
 template <typename BuilderFn>
@@ -73,9 +80,12 @@ torch::Tensor execute_binary_op_helper(const std::string& name, torch::Tensor a,
             ov::element::Type type_a = torch_dtype_to_ov(a);
             ov::element::Type type_b = torch_dtype_to_ov(b);
 
-            ov::element::Type fp_type = (type_a == ov::element::f32 || type_b == ov::element::f32)
-                                            ? ov::element::f32
-                                            : ov::element::f16;
+            ov::element::Type fp_type = ov::element::f32;
+            if (type_a == ov::element::f64 || type_b == ov::element::f64) {
+                fp_type = ov::element::f64;
+            } else if (type_a == ov::element::f16 && type_b == ov::element::f16) {
+                fp_type = ov::element::f16;
+            }
 
             auto arg_a = std::make_shared<ov::opset1::Parameter>(type_a, get_ov_shape(a));
             auto arg_b = std::make_shared<ov::opset1::Parameter>(type_b, get_ov_shape(b));

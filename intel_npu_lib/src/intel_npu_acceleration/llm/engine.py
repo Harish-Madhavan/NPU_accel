@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import re
 import time
 from typing import TYPE_CHECKING, Any
@@ -29,7 +30,8 @@ if TYPE_CHECKING:
     from intel_npu_acceleration.frontend.graph_module import NPUGraphModule
 
 logger = logging.getLogger("intel_npu_acceleration.llm")
-_SUPPORTED_HF_MODEL_TYPES = {"llama", "mistral"}
+_SUPPORTED_HF_MODEL_TYPES = {"llama", "mistral", "qwen2", "qwen3", "gemma2", "phi3"}
+_SUPPORTED_ROPE_SCALING_TYPES = {"default", "linear", "llama3"}
 
 
 def _from_pretrained_with_fallback(loader: Any, model_id: str, **kwargs: Any) -> Any:
@@ -60,15 +62,16 @@ def _validate_hf_config(hf_config: Any) -> None:
         raise ValueError(
             f"Unsupported Hugging Face model_type={model_type!r}; supported types: {supported}."
         )
-    if getattr(hf_config, "hidden_act", "silu") not in ("silu", "swish"):
-        raise ValueError("NPUCausalLM currently supports only SiLU/SwiGLU MLP activations.")
-    if getattr(hf_config, "attention_bias", False) or getattr(hf_config, "mlp_bias", False):
-        raise ValueError("NPUCausalLM does not yet support attention or MLP projection biases.")
+    hidden_act = getattr(hf_config, "hidden_act", "silu")
+    if hidden_act not in ("silu", "swish", "gelu_pytorch_tanh", "gelu"):
+        raise ValueError(f"NPUCausalLM does not support hidden_act={hidden_act!r}.")
+    if getattr(hf_config, "mlp_bias", False):
+        raise ValueError("NPUCausalLM does not yet support MLP projection biases.")
     rope_scaling = getattr(hf_config, "rope_scaling", None)
     if rope_scaling:
-        rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
-        if rope_type != "default" or float(rope_scaling.get("factor", 1.0)) != 1.0:
-            raise ValueError("NPUCausalLM does not yet support scaled or variant RoPE configurations.")
+        rope_type = rope_scaling.get("rope_type", rope_scaling.get("type", "default"))
+        if rope_type not in _SUPPORTED_ROPE_SCALING_TYPES:
+            raise ValueError(f"NPUCausalLM does not yet support rope_scaling type={rope_type!r}.")
     n_heads = getattr(hf_config, "num_attention_heads", 0)
     n_kv_heads = getattr(hf_config, "num_key_value_heads", None) or n_heads
     head_dim = getattr(hf_config, "head_dim", None)
@@ -87,6 +90,8 @@ def _sample_token(
     temperature: float,
     repetition_penalty: float,
     seen_token_ids: torch.Tensor,
+    top_k: int = 0,
+    top_p: float = 1.0,
 ) -> int:
     """Sample one token while reusing a tensor of seen IDs across decode steps."""
     flat_logits = logits.reshape(-1)
@@ -101,7 +106,19 @@ def _sample_token(
         flat_logits.index_copy_(0, seen_token_ids, penalized)
     try:
         if temperature > 0.0:
-            probs = torch.softmax(flat_logits / temperature, dim=-1)
+            scaled = flat_logits.float() / temperature
+            if top_k > 0 and top_k < scaled.numel():
+                kth = torch.topk(scaled, top_k).values[-1]
+                scaled = scaled.masked_fill(scaled < kth, float("-inf"))
+            probs = torch.softmax(scaled, dim=-1)
+            if 0.0 < top_p < 1.0:
+                sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+                cum_probs = torch.cumsum(sorted_probs, dim=-1)
+                mask = (cum_probs - sorted_probs) >= top_p
+                sorted_probs = sorted_probs.masked_fill(mask, 0.0)
+                sorted_probs /= sorted_probs.sum().clamp(min=1e-12)
+                sampled = int(torch.multinomial(sorted_probs, num_samples=1))
+                return int(sorted_idx[sampled])
             return int(torch.multinomial(probs, num_samples=1))
         return int(torch.argmax(flat_logits))
     finally:
@@ -132,6 +149,7 @@ class NPUCausalLM:
             config.head_dim or config.dim // config.n_heads,
             config.max_seq_len * 2,
             config.rope_theta,
+            rope_scaling=config.rope_scaling,
         )
         input_dtype = torch.float16
         if hasattr(npu_model, "target_torch_dtypes") and len(npu_model.target_torch_dtypes) > 1:
@@ -148,6 +166,7 @@ class NPUCausalLM:
         if hasattr(npu_model, "target_torch_dtypes") and len(npu_model.target_torch_dtypes) > 3:
             mask_dtype = npu_model.target_torch_dtypes[3]
         self._mask = torch.full((1, 1, 1, config.max_seq_len), float("-inf"), dtype=mask_dtype)
+        self._seen_token_ids = torch.zeros(config.max_seq_len + 1, dtype=torch.long)
 
     @classmethod
     def from_pretrained(
@@ -156,6 +175,7 @@ class NPUCausalLM:
         max_seq_len: int = 256,
         precision: str = "fp16",
         quantization: str = "none",
+        kv_cache_dtype: str = "fp32",
         cache_dir: str | None = None,
         force_recompile: bool = False,
         **kwargs: Any,
@@ -182,11 +202,15 @@ class NPUCausalLM:
         hf_config = _from_pretrained_with_fallback(AutoConfig, model_id_or_path, **revision_kwargs)
         _validate_hf_config(hf_config)
 
+        n_heads = getattr(hf_config, "num_attention_heads", 9)
+        n_kv_heads = getattr(hf_config, "num_key_value_heads", None) or n_heads
+        model_type = getattr(hf_config, "model_type", None)
+        has_qkv_bias = bool(getattr(hf_config, "attention_bias", False) or model_type == "qwen2")
         cfg = NPUTransformerConfig(
             dim=getattr(hf_config, "hidden_size", 576),
             n_layers=getattr(hf_config, "num_hidden_layers", 30),
-            n_heads=getattr(hf_config, "num_attention_heads", 9),
-            n_kv_heads=getattr(hf_config, "num_key_value_heads", 3),
+            n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
             vocab_size=getattr(hf_config, "vocab_size", 49152),
             hidden_dim=getattr(hf_config, "intermediate_size", 1536),
             norm_eps=getattr(hf_config, "rms_norm_eps", 1e-5),
@@ -194,8 +218,23 @@ class NPUCausalLM:
             rope_theta=getattr(hf_config, "rope_theta", 100000.0),
             head_dim=getattr(hf_config, "head_dim", None),
             sliding_window=getattr(hf_config, "sliding_window", None),
+            qkv_bias=has_qkv_bias,
+            qk_norm=(model_type == "qwen3"),
+            hidden_act=getattr(hf_config, "hidden_act", "silu"),
+            rope_scaling=getattr(hf_config, "rope_scaling", None),
+            attn_scale=getattr(hf_config, "query_pre_attn_scalar", None),
+            kv_cache_dtype=kv_cache_dtype,
+            gemma_rmsnorm=(model_type == "gemma2"),
+            attn_logit_softcapping=getattr(hf_config, "attn_logit_softcapping", None),
+            final_logit_softcapping=getattr(hf_config, "final_logit_softcapping", None),
         )
         clean_name = re.sub(r"[^\w\-.]", "_", os.path.basename(model_id_or_path.rstrip("/\\")))
+        try:
+            import openvino as ov
+
+            ov_version = getattr(ov, "__version__", "unknown")
+        except Exception:
+            ov_version = "unknown"
         identity = {
             "model": model_id_or_path,
             "revision": kwargs.get("revision", "main"),
@@ -203,6 +242,9 @@ class NPUCausalLM:
             "max_seq_len": max_seq_len,
             "precision": precision,
             "quantization": quantization,
+            "kv_cache_dtype": kv_cache_dtype,
+            "openvino_version": ov_version,
+            "platform": platform.platform(),
         }
         fingerprint = hashlib.sha256(
             json.dumps(identity, sort_keys=True, default=str).encode()
@@ -322,6 +364,8 @@ class NPUCausalLM:
         max_new_tokens: int = 50,
         temperature: float = 0.0,
         repetition_penalty: float = 1.1,
+        top_k: int = 0,
+        top_p: float = 1.0,
     ) -> Iterator[str]:
         """Generate text in streaming mode, yielding decoded token strings in real-time."""
         if max_new_tokens < 0:
@@ -351,7 +395,7 @@ class NPUCausalLM:
         cached_cos = self._cached_cos
         cached_sin = self._cached_sin
         config = self.config
-        seen_token_ids = torch.zeros(len(tokens) + max_new_tokens, dtype=torch.long)
+        seen_token_ids = self._seen_token_ids
         seen_token_ids[: len(tokens)] = torch.tensor(tokens, dtype=torch.long)
         seen_token_count = len(tokens)
 
@@ -390,44 +434,56 @@ class NPUCausalLM:
                 self._mark_visible_position(mask, curr_pos)
                 t0 = time.perf_counter()
                 self.npu_model.infer_direct_async(input_t, cos, sin, mask)
+                pending_async = True
 
-                for step in range(max_new_tokens):
-                    logits = self.npu_model.wait_direct()
-                    decode_latencies.append((time.perf_counter() - t0) * 1000.0)
+                try:
+                    for step in range(max_new_tokens):
+                        logits = self.npu_model.wait_direct()
+                        pending_async = False
+                        decode_latencies.append((time.perf_counter() - t0) * 1000.0)
 
-                    chosen_token = _sample_token(
-                        logits,
-                        temperature,
-                        repetition_penalty,
-                        seen_token_ids[:seen_token_count],
-                    )
-                    seen_token_ids[seen_token_count] = chosen_token
-                    seen_token_count += 1
-                    generated_tokens.append(chosen_token)
+                        chosen_token = _sample_token(
+                            logits,
+                            temperature,
+                            repetition_penalty,
+                            seen_token_ids[:seen_token_count],
+                            top_k=top_k,
+                            top_p=top_p,
+                        )
+                        seen_token_ids[seen_token_count] = chosen_token
+                        seen_token_count += 1
+                        generated_tokens.append(chosen_token)
 
-                    # Dispatch next token inference asynchronously into NPU hardware pipeline
-                    next_step = step + 1
-                    next_pos = start_pos + next_step
-                    is_done = (
-                        next_step >= max_new_tokens
-                        or next_pos >= config.max_seq_len
-                        or chosen_token == self.tokenizer.eos_token_id
-                    )
+                        # Dispatch next token inference asynchronously into NPU hardware pipeline
+                        next_step = step + 1
+                        next_pos = start_pos + next_step
+                        is_done = (
+                            next_step >= max_new_tokens
+                            or next_pos >= config.max_seq_len
+                            or chosen_token == self.tokenizer.eos_token_id
+                        )
 
-                    if not is_done:
-                        input_t[0, 0] = chosen_token
-                        cos = cached_cos[next_pos]
-                        sin = cached_sin[next_pos]
-                        self._mark_visible_position(mask, next_pos)
-                        t0 = time.perf_counter()
-                        self.npu_model.infer_direct_async(input_t, cos, sin, mask)
+                        if not is_done:
+                            input_t[0, 0] = chosen_token
+                            cos = cached_cos[next_pos]
+                            sin = cached_sin[next_pos]
+                            self._mark_visible_position(mask, next_pos)
+                            t0 = time.perf_counter()
+                            self.npu_model.infer_direct_async(input_t, cos, sin, mask)
+                            pending_async = True
 
-                    # Overlap CPU tokenizer decoding and streaming generator consumption with NPU execution!
-                    tok_text = self.tokenizer.decode([chosen_token])
-                    yield tok_text
+                        # Overlap CPU tokenizer decoding and streaming generator consumption with NPU execution!
+                        tok_text = self.tokenizer.decode([chosen_token])
+                        yield tok_text
 
-                    if is_done:
-                        break
+                        if is_done:
+                            break
+                finally:
+                    if pending_async:
+                        try:
+                            self.npu_model.wait_direct()
+                        except Exception:
+                            pass
             else:
                 for step in range(max_new_tokens):
                     curr_pos = start_pos + step
@@ -448,6 +504,8 @@ class NPUCausalLM:
                         temperature,
                         repetition_penalty,
                         seen_token_ids[:seen_token_count],
+                        top_k=top_k,
+                        top_p=top_p,
                     )
                     seen_token_ids[seen_token_count] = next_token
                     seen_token_count += 1
@@ -476,6 +534,8 @@ class NPUCausalLM:
         max_new_tokens: int = 50,
         temperature: float = 0.0,
         repetition_penalty: float = 1.1,
+        top_k: int = 0,
+        top_p: float = 1.0,
     ) -> str:
         """Generate text completion for a prompt, returning the full generated text."""
         result_parts = []
@@ -484,6 +544,8 @@ class NPUCausalLM:
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             repetition_penalty=repetition_penalty,
+            top_k=top_k,
+            top_p=top_p,
         ):
             result_parts.append(piece)
         return "".join(result_parts)

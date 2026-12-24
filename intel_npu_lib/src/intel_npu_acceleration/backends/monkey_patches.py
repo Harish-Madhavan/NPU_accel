@@ -71,11 +71,19 @@ def _tensor_to_npu(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tenso
 
     res = _original_tensor_to(self, *new_args, **new_kwargs)
     if target_is_npu:
+        if res is self and not (torch.is_grad_enabled() and res.requires_grad):
+            res = res.view_as(res)
         try:
             res._is_npu = True
         except Exception:
             pass
     elif has_dev:
+        if (
+            res is self
+            and getattr(self, "_is_npu", False)
+            and not (torch.is_grad_enabled() and res.requires_grad)
+        ):
+            res = res.view_as(res)
         try:
             res._is_npu = False
         except Exception:
@@ -114,12 +122,16 @@ def _module_to_npu(self: nn.Module, *args: Any, **kwargs: Any) -> nn.Module:
     if target_device is not None:
         device_mod = _get_device_module()
         if device_mod.is_available():
-            if hasattr(self, "_is_npu_compiled") and self._is_npu_compiled:  # type: ignore[attr-defined]
+            req_dtype = next((a for a in args if isinstance(a, torch.dtype)), kwargs.get("dtype"))
+            compiled_dtype = getattr(self, "_npu_compiled_dtype", None)
+            if getattr(self, "_is_npu_compiled", False) and (req_dtype is None or req_dtype == compiled_dtype):
                 return self
             try:
-                compiled = torch.compile(self, backend="npu")
+                base_mod = _original_module_to(self, dtype=req_dtype) if req_dtype is not None else self
+                compiled = torch.compile(base_mod, backend="npu")
                 compiled._is_npu_compiled = True  # type: ignore[attr-defined]
                 compiled._npu_device = target_device  # type: ignore[attr-defined]
+                compiled._npu_compiled_dtype = req_dtype  # type: ignore[attr-defined]
                 return compiled
             except Exception as e:
                 logger.warning(f"torch.compile(npu) failed: {e}")

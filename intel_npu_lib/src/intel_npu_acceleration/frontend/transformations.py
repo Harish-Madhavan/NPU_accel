@@ -97,9 +97,17 @@ def fold_scalar_parameter_inputs(
         orig_val = (
             example_input_tuple[idx] if idx < len(example_input_tuple) else None
         )
-        if isinstance(orig_val, (int, float)):
+        if isinstance(orig_val, bool):
+            const_node = ops.constant(bool(orig_val), dtype=bool)
+            param.output(0).replace(const_node.output(0))
+            logger.debug(
+                f"Replaced scalar bool input parameter '{name}' with Constant {orig_val}"
+            )
+        elif isinstance(orig_val, (int, float)):
             orig_type = param.get_element_type()
-            if orig_type == ov.Type.i64:
+            if orig_type == ov.Type.boolean:
+                const_node = ops.constant(bool(orig_val), dtype=bool)
+            elif orig_type == ov.Type.i64:
                 const_node = ops.constant(int(orig_val), dtype=np.int64)
             elif orig_type in [ov.Type.i32, ov.Type.i8, ov.Type.u8]:
                 const_node = ops.constant(int(orig_val), dtype=np.int32)
@@ -280,10 +288,13 @@ def transform_stateful_kv_cache(
 
         pos_shape = [1]
 
-        # Cache variable (f32)
+        # Cache variable (preserve input cache element type when static)
+        cache_elem_type = scatter_nodes[idx].input_value(0).get_element_type()
+        if cache_elem_type == ov.Type.dynamic:
+            cache_elem_type = ov.Type.f32
         info_cache = ov.op.util.VariableInfo()
         info_cache.data_shape = ov.PartialShape(cache_shape)
-        info_cache.data_type = ov.Type.f32
+        info_cache.data_type = cache_elem_type
         info_cache.variable_id = f"auto_cache_functional_{idx}_cache_state"
         var_cache = ov.op.util.Variable(info_cache)
         variables.append(var_cache)
@@ -315,13 +326,31 @@ def transform_stateful_kv_cache(
 
         new_pos = ops.add(read_pos, seq_len_1d)
 
-        # Convert read_pos to i32 only for ScatterUpdate indices
+        # Convert read_pos to i32 and build [pos, pos+1, ..., pos+seq_len-1] indices for ScatterUpdate
         pos_i32 = ops.convert(read_pos, destination_type=ov.Type.i32)
+        updates_shape = updates_val.get_partial_shape()
+        static_seq_len = (
+            updates_shape[1].get_length()
+            if updates_shape.rank.is_static and updates_shape.rank.get_length() > 1 and updates_shape[1].is_static
+            else None
+        )
+        if static_seq_len == 1:
+            scatter_indices = pos_i32
+        else:
+            start_scalar = ops.squeeze(pos_i32, ops.constant([0], dtype=np.int32))
+            seq_len_i32 = ops.convert(seq_len, destination_type=ov.Type.i32)
+            stop_scalar = ops.add(start_scalar, seq_len_i32)
+            scatter_indices = ops.range(
+                start_scalar,
+                stop_scalar,
+                ops.constant(1, dtype=np.int32),
+                output_type=ov.Type.i32,
+            )
 
         # Standard ScatterUpdate: axis = 1
         axis_const = ops.constant([1], dtype=np.int32)
         updated_cache = ops.scatter_update(
-            read_cache, pos_i32, updates_val, axis_const
+            read_cache, scatter_indices, updates_val, axis_const
         )
 
         # Replace all usages of the original ScatterElementsUpdate node with ScatterUpdate node
@@ -411,6 +440,14 @@ def transform_quantized_weights(
     if not quantized_linears:
         return ov_model
 
+    # Pre-index keys by trailing dotted segments to avoid O(ops * linears) suffix scans.
+    suffix_index: dict[str, list[str]] = {}
+    for key in quantized_linears:
+        parts = key.split(".")
+        for start in range(1, len(parts)):
+            suffix = ".".join(parts[start:])
+            suffix_index.setdefault(suffix, []).append(key)
+
     replaced_count = 0
     for op in list(ov_model.get_ops()):
         if op.get_type_name() != "Constant":
@@ -424,24 +461,44 @@ def transform_quantized_weights(
                 pname = pname[len(prefix) :]
 
         if pname not in quantized_linears:
-            matches = [k for k in quantized_linears if fname.endswith(k)]
-            if len(matches) == 1:
-                pname = matches[0]
-            else:
+            parts = pname.split(".")
+            matched_key: str | None = None
+            for start in range(1, len(parts)):
+                candidates = suffix_index.get(".".join(parts[start:]))
+                if candidates and len(candidates) == 1:
+                    matched_key = candidates[0]
+                    break
+            if matched_key is None:
                 continue
+            pname = matched_key
 
         lmod = quantized_linears[pname]
         target_ov_type = op.get_output_element_type(0)
         np_dtype = np.float16 if target_ov_type == ov.Type.f16 else np.float32
-        scale = lmod.weight_scale.detach().cpu().numpy().astype(np_dtype)
+        ws = lmod.weight_scale
+        if isinstance(ws, torch.Tensor):
+            scale = ws.detach().cpu().numpy().astype(np_dtype)
+        else:
+            scale = np.array(ws, dtype=np_dtype)
 
+        is_per_group = (
+            getattr(lmod, "quantization_granularity", None) == "per-group"
+            and scale.ndim == 3
+        )
         if lmod.quantization_mode in ("int8", "int4_sym"):
             ov_q_type = ov.Type.i8 if lmod.quantization_mode == "int8" else ov.Type.i4
             w_q = lmod.weight.data.detach().cpu().numpy()
             c_q = ops.constant(w_q, dtype=ov_q_type, name=fname + "/quant")
             c_f = ops.convert(c_q, destination_type=target_ov_type)
             s_const = ops.constant(scale, dtype=target_ov_type, name=fname + "/scale")
-            qdq = ops.multiply(c_f, s_const, name=fname + "/dequant")
+            if is_per_group:
+                out_f, in_f = w_q.shape
+                g_size = getattr(lmod, "weight_group_size", in_f // scale.shape[1])
+                c_f_g = ops.reshape(c_f, ops.constant([out_f, scale.shape[1], g_size], dtype=np.int64), special_zero=False)
+                qdq_g = ops.multiply(c_f_g, s_const, name=fname + "/dequant_grp")
+                qdq = ops.reshape(qdq_g, ops.constant([out_f, in_f], dtype=np.int64), special_zero=False, name=fname + "/dequant")
+            else:
+                qdq = ops.multiply(c_f, s_const, name=fname + "/dequant")
             op.output(0).replace(qdq.output(0))
             replaced_count += 1
         elif lmod.quantization_mode == "int4":
@@ -451,6 +508,10 @@ def transform_quantized_weights(
             c_u4 = ops.constant(w_unp, dtype=ov.Type.u4, name=fname + "/int4")
             c_f = ops.convert(c_u4, destination_type=target_ov_type)
             s_const = ops.constant(scale, dtype=target_ov_type, name=fname + "/scale")
+            if is_per_group:
+                out_f, in_f = w_unp.shape
+                g_size = getattr(lmod, "weight_group_size", in_f // scale.shape[1])
+                c_f = ops.reshape(c_f, ops.constant([out_f, scale.shape[1], g_size], dtype=np.int64), special_zero=False)
             if zp is not None:
                 zp_np = (
                     zp.detach().cpu().numpy().astype(np_dtype)
@@ -462,6 +523,8 @@ def transform_quantized_weights(
                 qdq = ops.multiply(sub_zp, s_const, name=fname + "/dequant")
             else:
                 qdq = ops.multiply(c_f, s_const, name=fname + "/dequant")
+            if is_per_group:
+                qdq = ops.reshape(qdq, ops.constant([out_f, in_f], dtype=np.int64), special_zero=False, name=fname + "/dequant_flat")
             op.output(0).replace(qdq.output(0))
             replaced_count += 1
 
@@ -567,10 +630,18 @@ def apply_pre_post_processing(
 
     if "input" in preprocess_config:
         inp_cfg = preprocess_config["input"]
-        if isinstance(inp_cfg, dict) and not any(
-            k in ["layout", "element_type", "model_layout", "mean", "scale"]
-            for k in inp_cfg
-        ):
+        _single_input_keys = {
+            "layout",
+            "element_type",
+            "model_layout",
+            "mean",
+            "scale",
+            "shape",
+            "color_format",
+            "model_color_format",
+            "resize",
+        }
+        if isinstance(inp_cfg, dict) and not any(k in _single_input_keys for k in inp_cfg):
             for idx, item_cfg in inp_cfg.items():
                 configure_input_ppp(ppp.input(idx), item_cfg)
         else:

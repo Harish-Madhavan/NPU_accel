@@ -27,7 +27,8 @@ torch::Dtype ov_dtype_to_torch(ov::element::Type ov_type) {
         {ov::element::u8, torch::kByte}, {ov::element::boolean, torch::kBool}
     };
     auto it = map.find(ov_type);
-    return it != map.end() ? it->second : torch::kFloat;
+    if (it != map.end()) return it->second;
+    TORCH_CHECK(false, "[Intel NPU] Unsupported OpenVINO dtype: ", ov_type.get_type_name());
 }
 
 torch::Tensor ensure_contiguous(const torch::Tensor& t) {
@@ -51,6 +52,12 @@ std::string format_int_list(const std::string& prefix, const std::vector<int64_t
     return s;
 }
 
+std::string format_double(double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.17g", v);
+    return std::string(buf);
+}
+
 std::string get_shape_str(const torch::Tensor& t) {
     std::string s;
     s.reserve(t.dim() * 8);
@@ -68,6 +75,10 @@ std::string get_key(const std::string& op_name, const std::vector<torch::Tensor>
     key += op_name;
     key += '_';
     for (const auto& t : inputs) {
+        if (!t.defined()) {
+            key += "undef_";
+            continue;
+        }
         for (auto s : t.sizes()) {
             key += std::to_string(s);
             key += 'x';
@@ -93,12 +104,13 @@ torch::Tensor mul_scalar(const torch::Tensor& t, double value) {
     return npu_mul(t, scalar);
 }
 
-std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
-                                                   std::shared_ptr<ov::Model> model,
-                                                   const std::vector<torch::Tensor>& inputs) {
+std::vector<torch::Tensor> execute_multi_output_op_with_full_key(
+    const std::string& key,
+    const std::string& full_key,
+    std::shared_ptr<ov::Model> model,
+    const std::vector<torch::Tensor>& inputs) {
     try {
         auto& backend = NPUBackend::getInstance();
-        const std::string full_key = key + "_" + backend.getCompileConfigKey();
         backend.getOrCompileModel(full_key, model);
         auto infer_request = backend.getOrCachedInferRequest(full_key);
 
@@ -110,10 +122,13 @@ std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
 
         for (size_t i = 0; i < contiguous_inputs.size(); ++i) {
             const auto& t = contiguous_inputs[i];
+            TORCH_CHECK(t.device().is_cpu(),
+                        "[Intel NPU] Expected CPU tensor for NPU execution at input ", i,
+                        ", got ", t.device());
             ov::element::Type ov_type = torch_dtype_to_ov(t);
             ov::Shape shape(t.sizes().begin(), t.sizes().end());
 
-            ov::Tensor input_tensor(ov_type, shape, t.data_ptr());
+            ov::Tensor input_tensor(ov_type, shape, t.numel() > 0 ? t.data_ptr() : nullptr);
             infer_request.set_input_tensor(i, input_tensor);
         }
 
@@ -162,6 +177,14 @@ std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
                     "[Intel NPU] Multi-output execution failed for key '" + key + "': " + std::string(e.what()));
     }
     return {};
+}
+
+std::vector<torch::Tensor> execute_multi_output_op(const std::string& key,
+                                                   std::shared_ptr<ov::Model> model,
+                                                   const std::vector<torch::Tensor>& inputs) {
+    auto& backend = NPUBackend::getInstance();
+    const std::string full_key = key + "_" + backend.getCompileConfigKey();
+    return execute_multi_output_op_with_full_key(key, full_key, std::move(model), inputs);
 }
 
 torch::Tensor execute_op(const std::string& key, std::shared_ptr<ov::Model> model,

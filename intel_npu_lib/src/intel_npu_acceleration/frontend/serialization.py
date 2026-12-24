@@ -173,6 +173,7 @@ def import_compiled_model(
                 else core.import_model(data, target_device)
             )
         except Exception:
+            data.seek(0)
             compiled = core.import_model(data, target_device)
 
     input_names = [p.any_name for p in compiled.inputs]

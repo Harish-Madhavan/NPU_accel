@@ -74,7 +74,7 @@ def _setup_torch_npu_module() -> None:
         npu_module.get_rng_state = lambda device=None: torch.get_rng_state()  # type: ignore[attr-defined]
         npu_module.set_rng_state = lambda state, device=None: torch.set_rng_state(state) if len(state) > 0 else None  # type: ignore[attr-defined]
 
-        # AMP — NPU supports fp16/bf16 (mirrors cuda/xpu)
+        # AMP — NPU executes fp16 natively and auto-downcasts bf16 -> fp16 in graph mode
         npu_module.get_amp_supported_dtype = lambda: [torch.float16, torch.bfloat16]  # type: ignore[attr-defined]
         npu_module.is_bf16_supported = lambda: True  # type: ignore[attr-defined]
         npu_module.is_fp16_supported = lambda: True  # type: ignore[attr-defined]
@@ -155,10 +155,10 @@ def _setup_torch_npu_module() -> None:
                 pass
 
             def record_event(self, event=None):
-                e = Event()
-                if event:
-                    event.record(self)
-                return e
+                if event is None:
+                    event = Event()
+                event.record(self)
+                return event
 
             def __repr__(self):
                 return f"<torch.npu.Stream device={self.device} priority={self.priority}>"
@@ -223,7 +223,11 @@ def _setup_torch_npu_module() -> None:
 
             amp_kwargs: dict[str, Any] = {
                 "autocast": lambda *a, **kw: torch.autocast(*a, device_type="npu", **kw),
-                "GradScaler": torch.amp.GradScaler if hasattr(torch, "amp") else torch.cuda.amp.GradScaler,  # type: ignore[attr-defined]
+                "GradScaler": (
+                    functools.partial(torch.amp.GradScaler, device="npu")
+                    if hasattr(torch, "amp")
+                    else torch.cuda.amp.GradScaler  # type: ignore[attr-defined]
+                ),
             }
             # torch.amp.custom_fwd/custom_bwd exist on torch>=2.4; binding
             # device_type up front mirrors torch.cuda.amp.custom_fwd/bwd.

@@ -123,7 +123,7 @@ def is_available() -> bool:
     if core is None:
         return False
     try:
-        return "NPU" in core.available_devices
+        return any("NPU" in d for d in core.available_devices)
     except Exception as e:
         logger.debug(f"OpenVINO NPU probe failed: {e}")
         return False
@@ -396,9 +396,11 @@ def get_device_properties(device: int = 0) -> dict[str, Any]:
             except Exception:
                 props["optimal_infer_requests"] = 1
             try:
-                props["total_memory"] = int(core.get_property("NPU", "NPU_DEVICE_TOTAL_MEM_SIZE"))
+                total_mem = int(core.get_property("NPU", "NPU_DEVICE_TOTAL_MEM_SIZE"))
             except Exception:
-                props["total_memory"] = 16 * 1024 * 1024 * 1024
+                total_mem = 0
+            # Some NPU drivers report 0 for shared/unified system memory; fall back to 16 GiB.
+            props["total_memory"] = total_mem if total_mem > 0 else 16 * 1024 * 1024 * 1024
             try:
                 props["allocated_memory"] = int(core.get_property("NPU", "NPU_DEVICE_ALLOC_MEM_SIZE"))
             except Exception:

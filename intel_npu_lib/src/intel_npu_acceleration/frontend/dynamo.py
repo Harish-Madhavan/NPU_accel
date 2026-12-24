@@ -81,15 +81,13 @@ try:
             kwargs.setdefault("dynamic_buckets", True)
 
         # Automatic PyTorch Autocast detection
-        if (
-            torch.is_autocast_enabled()
-            or (hasattr(torch, "is_autocast_enabled") and torch.is_autocast_enabled("npu"))
-            or (hasattr(torch, "is_autocast_cpu_enabled") and torch.is_autocast_cpu_enabled())
-        ):
+        npu_autocast = torch.is_autocast_enabled() or torch.is_autocast_enabled("npu")
+        cpu_autocast = hasattr(torch, "is_autocast_cpu_enabled") and torch.is_autocast_cpu_enabled()
+        if npu_autocast or cpu_autocast:
             autocast_dtype = None
             if hasattr(torch, "get_autocast_dtype"):
                 try:
-                    autocast_dtype = torch.get_autocast_dtype("npu")
+                    autocast_dtype = torch.get_autocast_dtype("npu" if npu_autocast else "cpu")
                 except Exception:
                     pass
             if autocast_dtype == torch.bfloat16:
@@ -109,11 +107,21 @@ try:
             else:
                 filtered_inputs.append(val)
                 used_mask.append(True)
-        if not all(used_mask):
+        pruned_unused = not all(used_mask)
+        if pruned_unused:
             gm.recompile()
             example_inputs = filtered_inputs
 
         compiled = compile_to_npu(gm, tuple(example_inputs), **kwargs)
+
+        if pruned_unused:
+            kept_indices = tuple(i for i, keep in enumerate(used_mask) if keep)
+            base_compiled = compiled
+
+            def _filtered_compiled(*args: Any) -> Any:
+                return base_compiled(*(args[i] for i in kept_indices if i < len(args)))
+
+            compiled = _filtered_compiled
 
         output_node = None
         for node in gm.graph.nodes:
@@ -123,33 +131,17 @@ try:
 
         if output_node is not None:
             ret_vals = output_node.args[0]
-            is_tuple = isinstance(ret_vals, tuple)
-            is_list = isinstance(ret_vals, list)
-
-            if is_tuple:
+            if isinstance(ret_vals, (tuple, list)):
+                container_type = type(ret_vals)
                 num_outputs = len(ret_vals)
 
-                def tuple_wrapper(*args: Any, **wrapper_kwargs: Any) -> tuple:
-                    res = compiled(*args, **wrapper_kwargs)
+                def _container_wrapper(*args: Any, **wrapper_kwargs: Any) -> Any:
+                    res = compiled(*args)
                     if num_outputs == 1:
-                        if isinstance(res, tuple):
-                            return res
-                        return (res,)
-                    return tuple(res) if isinstance(res, (list, tuple)) else (res,)
+                        return res if isinstance(res, container_type) else container_type((res,))
+                    return container_type(res) if isinstance(res, (list, tuple)) else container_type((res,))
 
-                return tuple_wrapper
-            elif is_list:
-                num_outputs = len(ret_vals)
-
-                def list_wrapper(*args: Any, **wrapper_kwargs: Any) -> list:
-                    res = compiled(*args, **wrapper_kwargs)
-                    if num_outputs == 1:
-                        if isinstance(res, list):
-                            return res
-                        return [res]
-                    return list(res) if isinstance(res, (list, tuple)) else [res]
-
-                return list_wrapper
+                return _container_wrapper
 
         return compiled
 

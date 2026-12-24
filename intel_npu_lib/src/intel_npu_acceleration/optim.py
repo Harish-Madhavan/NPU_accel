@@ -295,6 +295,21 @@ class NPUSGD(torch.optim.Optimizer):
 
                 state = self.state[p]
                 has_buf = "momentum_buffer" in state
+                if p.numel() < _OPTIM_MICRO_THRESHOLD:
+                    d_p = grad
+                    if weight_decay != 0.0:
+                        d_p = d_p.add(p.data, alpha=weight_decay)
+                    if momentum != 0.0:
+                        if not has_buf:
+                            buf = d_p.clone()
+                        else:
+                            buf = state["momentum_buffer"]
+                            buf.mul_(momentum).add_(d_p, alpha=1.0 - dampening)
+                        state["momentum_buffer"] = buf
+                        d_p = d_p.add(buf, alpha=momentum) if nesterov else buf
+                    p.data.add_(d_p, alpha=-lr)
+                    continue
+
                 buf = state.get("momentum_buffer", torch.empty(0, dtype=p.dtype))
 
                 new_p, new_buf = F_npu.sgd_step(

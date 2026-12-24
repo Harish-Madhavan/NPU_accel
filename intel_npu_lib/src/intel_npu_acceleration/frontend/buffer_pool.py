@@ -69,18 +69,24 @@ class LeasedBufferPool:
             self._active.add(id(buf))
             return buf
 
+    _MAX_IDLE_BUFFERS = 64
+
     def get_ov_tensor(self, buf: torch.Tensor) -> ov.Tensor:
         buf_id = id(buf)
-        ov_t = self._cached_ov_tensors.get(buf_id)
-        if ov_t is None:
-            ov_t = ov.Tensor(buf.numpy(), shared_memory=True)
-            self._cached_ov_tensors[buf_id] = ov_t
-        return ov_t
+        with self._lock:
+            ov_t = self._cached_ov_tensors.get(buf_id)
+            if ov_t is None:
+                ov_t = ov.Tensor(buf.numpy(), shared_memory=True)
+                self._cached_ov_tensors[buf_id] = ov_t
+            return ov_t
 
     def release(self, buf_id: int, buf: torch.Tensor) -> None:
         with self._lock:
             if buf_id in self._active:
                 self._active.remove(buf_id)
-                self.idle_buffers.append(buf)
+                if len(self.idle_buffers) < self._MAX_IDLE_BUFFERS:
+                    self.idle_buffers.append(buf)
+                else:
+                    self._cached_ov_tensors.pop(buf_id, None)
 
 

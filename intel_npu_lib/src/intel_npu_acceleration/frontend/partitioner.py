@@ -88,23 +88,13 @@ def _calibrate_children(parent: Any, example_inputs: tuple) -> tuple[dict, dict]
 
         return hook
 
-    try:
-        calibration_parent = copy.deepcopy(parent)
-    except Exception as exc:
-        logger.warning(
-            "Skipping partition calibration because the module could not be "
-            "copied safely (%s).",
-            exc,
-        )
-        return {}, {}
-
-    for name, child in calibration_parent.named_children():
+    for name, child in parent.named_children():
         hooks.append(child.register_forward_pre_hook(make_pre_hook(name)))
         hooks.append(child.register_forward_hook(make_post_hook(name)))
 
     with torch.no_grad():
         try:
-            calibration_parent(*example_inputs)
+            parent(*example_inputs)
         except Exception as e:
             logger.debug(f"Calibration forward pass notice: {e}")
         finally:

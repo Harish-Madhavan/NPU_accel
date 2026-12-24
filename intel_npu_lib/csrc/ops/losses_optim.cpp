@@ -122,7 +122,10 @@ torch::Tensor npu_cross_entropy_loss_backward(torch::Tensor grad_output, torch::
 
     std::shared_ptr<ov::Node> scaled_diff = diff;
     if (reduction == 1) {
-        float n_val = static_cast<float>(pred.dim() > 1 ? pred.size(0) : 1);
+        int64_t denom = (target.dim() == pred.dim())
+                            ? (target.numel() / std::max<int64_t>(pred.size(-1), 1))
+                            : target.numel();
+        float n_val = static_cast<float>(denom > 0 ? denom : 1);
         auto scale_c = ov::opset1::Constant::create(arg_p->get_element_type(), ov::Shape{}, {1.0f / n_val});
         scaled_diff = std::make_shared<ov::opset1::Multiply>(diff, scale_c);
     }
@@ -183,13 +186,14 @@ static std::vector<torch::Tensor> npu_adam_step_impl(torch::Tensor param, torch:
                                                      double lr, double beta1, double beta2, double eps,
                                                      double weight_decay, int64_t step,
                                                      bool decoupled_weight_decay) {
+    TORCH_CHECK(step >= 1, "[Intel NPU] Adam step must be >= 1, got ", step);
     const std::string op_name = decoupled_weight_decay ? "adamw_step" : "adam_step";
     // Cache by tensor shapes/dtypes and static hyperparams (beta1, beta2, eps, weight_decay presence);
     // step-varying bias corrections, lr, and decoupled decay factor are passed as 0-D scalar Parameters
     // so the compiled NPU graph is reused across all training steps and lr schedules.
-    std::string extra = std::to_string(beta1) + "_" +
-                        std::to_string(beta2) + "_" + std::to_string(eps) + "_" +
-                        (decoupled_weight_decay ? "1_" : (std::to_string(weight_decay) + "_")) +
+    std::string extra = format_double(beta1) + "_" +
+                        format_double(beta2) + "_" + format_double(eps) + "_" +
+                        (decoupled_weight_decay ? "1_" : (format_double(weight_decay) + "_")) +
                         (weight_decay != 0.0 ? "wd" : "nowd");
     std::string key = get_key(op_name, {param, grad, exp_avg, exp_avg_sq}, extra);
 
@@ -289,11 +293,11 @@ std::vector<torch::Tensor> npu_sgd_step(torch::Tensor param, torch::Tensor grad,
     // Omit lr from cache key and pass it as a 0-D scalar Parameter so lr schedulers never recompile.
     std::string extra;
     extra.reserve(64);
-    extra += std::to_string(momentum);
+    extra += format_double(momentum);
     extra += "_";
-    extra += std::to_string(weight_decay);
+    extra += format_double(weight_decay);
     extra += "_";
-    extra += std::to_string(dampening);
+    extra += format_double(dampening);
     extra += "_";
     extra += nesterov ? "1" : "0";
     extra += "_";
@@ -348,7 +352,9 @@ std::vector<torch::Tensor> npu_sgd_step(torch::Tensor param, torch::Tensor grad,
         auto step_val = std::make_shared<ov::opset1::Multiply>(update_dir, arg_lr);
         auto new_p = std::make_shared<ov::opset1::Subtract>(arg_p, step_val);
 
-        std::string key = get_key("sgd_step", {param, grad}, extra);
+        std::string key = has_momentum_buffer
+                              ? get_key("sgd_step", {param, grad, momentum_buffer}, extra)
+                              : get_key("sgd_step", {param, grad}, extra);
         auto model = std::make_shared<ov::Model>(
             ov::OutputVector{new_p, new_buf},
             params
@@ -358,7 +364,9 @@ std::vector<torch::Tensor> npu_sgd_step(torch::Tensor param, torch::Tensor grad,
         auto step_val = std::make_shared<ov::opset1::Multiply>(effective_grad, arg_lr);
         auto new_p = std::make_shared<ov::opset1::Subtract>(arg_p, step_val);
 
-        std::string key = get_key("sgd_step", {param, grad}, extra);
+        std::string key = has_momentum_buffer
+                              ? get_key("sgd_step", {param, grad, momentum_buffer}, extra)
+                              : get_key("sgd_step", {param, grad}, extra);
         auto model = std::make_shared<ov::Model>(
             ov::OutputVector{new_p},
             ov::ParameterVector{arg_p, arg_g, arg_lr}

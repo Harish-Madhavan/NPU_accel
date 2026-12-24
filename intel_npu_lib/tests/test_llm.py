@@ -61,7 +61,7 @@ def test_npu_transformer_config():
     assert custom.n_kv_heads == 2
 
 
-@pytest.mark.parametrize("model_type", ["llama", "mistral"])
+@pytest.mark.parametrize("model_type", ["llama", "mistral", "qwen2"])
 def test_supported_huggingface_architecture_validation(model_type):
     class Config:
         pass
@@ -81,14 +81,54 @@ def test_huggingface_architecture_rejects_unsupported_biases():
     class Config:
         model_type = "llama"
         hidden_act = "silu"
-        attention_bias = True
-        mlp_bias = False
+        attention_bias = False
+        mlp_bias = True
         num_attention_heads = 8
         num_key_value_heads = 2
         hidden_size = 512
 
-    with pytest.raises(ValueError, match="projection biases"):
+    with pytest.raises(ValueError, match="MLP projection biases"):
         _validate_hf_config(Config())
+
+
+def test_sample_token_top_k_top_p():
+    logits = torch.tensor([[1.0, 5.0, 2.0, -10.0]])
+    chosen = _sample_token(
+        logits,
+        temperature=0.5,
+        repetition_penalty=1.0,
+        seen_token_ids=torch.empty(0, dtype=torch.long),
+        top_k=1,
+        top_p=0.9,
+    )
+    assert chosen == 1
+
+
+def test_stateful_causal_lm_qkv_bias_loading():
+    cfg = NPUTransformerConfig(
+        dim=16, n_layers=1, n_heads=2, n_kv_heads=2, vocab_size=32, hidden_dim=32, max_seq_len=16, qkv_bias=True
+    )
+    model = StatefulCausalLM(cfg)
+    sd = {
+        "model.embed_tokens.weight": torch.randn(32, 16),
+        "model.norm.weight": torch.ones(16),
+        "lm_head.weight": torch.randn(32, 16),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn(16, 16),
+        "model.layers.0.self_attn.k_proj.weight": torch.randn(16, 16),
+        "model.layers.0.self_attn.v_proj.weight": torch.randn(16, 16),
+        "model.layers.0.self_attn.q_proj.bias": torch.ones(16),
+        "model.layers.0.self_attn.k_proj.bias": torch.full((16,), 2.0),
+        "model.layers.0.self_attn.v_proj.bias": torch.full((16,), 3.0),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(16, 16),
+        "model.layers.0.mlp.gate_proj.weight": torch.randn(32, 16),
+        "model.layers.0.mlp.up_proj.weight": torch.randn(32, 16),
+        "model.layers.0.mlp.down_proj.weight": torch.randn(16, 32),
+        "model.layers.0.input_layernorm.weight": torch.ones(16),
+        "model.layers.0.post_attention_layernorm.weight": torch.ones(16),
+    }
+    model.load_huggingface_state_dict(sd)
+    assert model.layers[0].attention.wqkv.bias is not None
+    assert model.layers[0].attention.wqkv.bias.shape == (48,)
 
 
 def test_sample_token_reuses_seen_ids_and_restores_logits():
@@ -358,3 +398,61 @@ def test_npu_causal_lm_accepts_chat_messages_and_sliding_window():
     assert torch.isneginf(mask[0, 0, 0, 0])
     assert mask[0, 0, 0, 1] == 0
     assert mask[0, 0, 0, 2] == 0
+
+
+@pytest.mark.parametrize("model_type,hidden_act", [("qwen3", "silu"), ("gemma2", "gelu_pytorch_tanh"), ("phi3", "silu")])
+def test_extended_hf_architectures_and_rope_scaling(model_type, hidden_act):
+    class Config:
+        pass
+
+    config = Config()
+    config.model_type = model_type
+    config.hidden_act = hidden_act
+    config.attention_bias = False
+    config.mlp_bias = False
+    config.num_attention_heads = 8
+    config.num_key_value_heads = 2
+    config.hidden_size = 512
+    config.rope_scaling = {"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}
+    _validate_hf_config(config)
+
+    cos, sin = precompute_freqs_cis(16, end=32, rope_scaling=config.rope_scaling)
+    assert cos.shape == (32, 8)
+    assert sin.shape == (32, 8)
+
+
+def test_batched_attention_and_phi3_qwen3_loading():
+    # Verify bsz > 1 and seqlen > 1 in FusedStatefulAttention
+    cfg_batch = NPUTransformerConfig(
+        dim=16, n_layers=1, n_heads=2, n_kv_heads=2, vocab_size=32, hidden_dim=32, max_seq_len=16, kv_cache_dtype="fp16"
+    )
+    attn = FusedStatefulAttention(cfg_batch)
+    assert attn.cache_k.cache.dtype == torch.float16
+    x_batch = torch.randn(2, 3, 16)
+    cos, sin = precompute_freqs_cis(8, end=16)
+    mask = torch.zeros(1, 1, 3, 3)
+    out = attn(x_batch, cos[:3], sin[:3], mask)
+    assert out.shape == (2, 3, 16)
+
+    # Verify Phi-3 fused layout and Qwen3 qk_norm loading
+    cfg_phi = NPUTransformerConfig(dim=16, n_layers=1, n_heads=2, n_kv_heads=2, vocab_size=32, hidden_dim=32, max_seq_len=16)
+    phi_model = StatefulCausalLM(cfg_phi)
+    phi_sd = {
+        "model.embed_tokens.weight": torch.randn(32, 16),
+        "model.norm.weight": torch.ones(16),
+        "lm_head.weight": torch.randn(32, 16),
+        "model.layers.0.self_attn.qkv_proj.weight": torch.randn(48, 16),
+        "model.layers.0.self_attn.o_proj.weight": torch.randn(16, 16),
+        "model.layers.0.mlp.gate_up_proj.weight": torch.randn(64, 16),
+        "model.layers.0.mlp.down_proj.weight": torch.randn(16, 32),
+        "model.layers.0.input_layernorm.weight": torch.ones(16),
+        "model.layers.0.post_attention_layernorm.weight": torch.ones(16),
+    }
+    phi_model.load_huggingface_state_dict(phi_sd)
+
+    cfg_q3 = NPUTransformerConfig(
+        dim=16, n_layers=1, n_heads=2, n_kv_heads=2, vocab_size=32, hidden_dim=32, max_seq_len=16, qk_norm=True
+    )
+    q3_model = StatefulCausalLM(cfg_q3)
+    assert q3_model.layers[0].attention.q_norm is not None
+    assert q3_model.layers[0].attention.k_norm is not None

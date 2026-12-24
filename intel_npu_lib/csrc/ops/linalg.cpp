@@ -18,7 +18,7 @@ torch::Tensor npu_matmul(torch::Tensor a, torch::Tensor b) {
 torch::Tensor npu_linear(torch::Tensor input, torch::Tensor weight, torch::Tensor bias) {
     // Linear: y = x * W^T + b
     bool has_bias = bias.defined() && bias.numel() > 0;
-    std::string key = get_key("linear", {input, weight}, has_bias ? "_bias" : "");
+    std::string key = get_key("linear", {input, weight}, has_bias ? ("_bias_" + get_shape_str(bias)) : "");
 
     ov::element::Type ov_in_type = torch_dtype_to_ov(input);
     ov::element::Type ov_w_type = torch_dtype_to_ov(weight);
@@ -42,7 +42,7 @@ torch::Tensor npu_linear(torch::Tensor input, torch::Tensor weight, torch::Tenso
     std::vector<torch::Tensor> inputs = {input, weight};
 
     if (has_bias) {
-        auto arg_b = std::make_shared<ov::opset1::Parameter>(ov_in_type, get_ov_shape(bias));
+        auto arg_b = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(bias), get_ov_shape(bias));
         result = std::make_shared<ov::opset1::Add>(result, arg_b);
         params.push_back(arg_b);
         inputs.push_back(bias);
@@ -59,7 +59,7 @@ torch::Tensor npu_scaled_dot_product_attention(torch::Tensor query, torch::Tenso
     extra.reserve(64);
     extra += "sdpa_";
     extra += is_causal ? "1_" : "0_";
-    extra += std::to_string(scale);
+    extra += format_double(scale);
     extra += "_";
     if (attn_mask.defined() && attn_mask.numel() > 0) extra += "mask_";
 
@@ -68,17 +68,16 @@ torch::Tensor npu_scaled_dot_product_attention(torch::Tensor query, torch::Tenso
 
     std::string op_key = get_key("sdpa", key_inputs, extra);
 
-    ov::element::Type ov_type = torch_dtype_to_ov(query);
-    auto arg_q = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(query));
-    auto arg_k = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(key));
-    auto arg_v = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(value));
+    auto arg_q = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(query), get_ov_shape(query));
+    auto arg_k = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(key), get_ov_shape(key));
+    auto arg_v = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(value), get_ov_shape(value));
 
     ov::ParameterVector params = {arg_q, arg_k, arg_v};
     std::vector<torch::Tensor> inputs = {query, key, value};
 
     std::shared_ptr<ov::Node> arg_mask = nullptr;
     if (attn_mask.defined() && attn_mask.numel() > 0) {
-        auto p_mask = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(attn_mask));
+        auto p_mask = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(attn_mask), get_ov_shape(attn_mask));
         arg_mask = p_mask;
         params.push_back(p_mask);
         inputs.push_back(attn_mask);

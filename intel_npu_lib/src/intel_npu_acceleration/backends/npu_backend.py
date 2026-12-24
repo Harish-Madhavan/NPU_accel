@@ -85,11 +85,11 @@ logger = logging.getLogger("intel_npu_acceleration.backends.npu")
 
 def register_pytorch_backend() -> bool:
     """Register Intel NPU as a first-class PyTorch PrivateUse1 backend."""
-    ok = _register_privateuse1_backend()
     try:
         _setup_torch_npu_module()
     except Exception as e:
         logger.warning(f"Failed to setup torch.npu: {e}")
+    ok = _register_privateuse1_backend()
     try:
         _setup_patches()
     except Exception as e:

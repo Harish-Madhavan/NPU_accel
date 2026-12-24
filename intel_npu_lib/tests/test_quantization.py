@@ -164,3 +164,18 @@ class TestQuantization:
         compiled_out = compiled_model(x)
 
         assert torch.allclose(compiled_out, orig_out, atol=0.3, rtol=0.3)
+
+    def test_quantize_api_int4_per_group(self):
+        model = nn.Sequential(nn.Linear(32, 8, bias=False))
+        x = torch.randn(2, 32)
+        orig_out = model(x)
+
+        quantize(model, mode="int4", granularity="per-group", group_size=16)
+        assert model[0].weight.dtype == torch.uint8
+        assert model[0].weight.shape == (8, 16)
+        assert model[0].weight_scale.shape == (8, 2, 1)
+        assert model[0].weight_zero_point.shape == (8, 2, 1)
+
+        compiled_model = compile_to_npu(model, x)
+        compiled_out = compiled_model(x)
+        assert torch.allclose(compiled_out, orig_out, atol=0.3, rtol=0.3)

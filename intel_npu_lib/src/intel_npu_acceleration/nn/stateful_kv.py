@@ -48,7 +48,13 @@ class NPUStatefulKVCache(nn.Module):
             return updated
         else:
             # Fallback eager path (CPU execution / calibration)
-            self.cache[:, self.current_pos : self.current_pos + seq_len] = new_kv
+            if self.current_pos + seq_len > self.max_seq_len:
+                raise ValueError(
+                    f"KV cache overflow: current_pos={self.current_pos} + seq_len={seq_len} > max_seq_len={self.max_seq_len}"
+                )
+            self.cache[:, self.current_pos : self.current_pos + seq_len] = new_kv.to(
+                dtype=self.cache.dtype, device=self.cache.device
+            )
             self.current_pos += seq_len
             self.pos.fill_(int(self.current_pos))
             return self.cache

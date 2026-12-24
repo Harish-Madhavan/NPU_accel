@@ -23,14 +23,14 @@ torch::Tensor npu_silu(torch::Tensor a) {
 }
 
 torch::Tensor npu_rmsnorm(torch::Tensor input, torch::Tensor weight, float epsilon) {
-    std::string key = get_key("rmsnorm", {input, weight}, std::to_string(epsilon));
+    std::string key = get_key("rmsnorm", {input, weight}, format_double(epsilon));
 
     ov::element::Type ov_type = torch_dtype_to_ov(input);
     ov::Shape input_shape = get_ov_shape(input);
     ov::Shape weight_shape = get_ov_shape(weight);
 
     auto arg_input = std::make_shared<ov::opset1::Parameter>(ov_type, input_shape);
-    auto arg_weight = std::make_shared<ov::opset1::Parameter>(ov_type, weight_shape);
+    auto arg_weight = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(weight), weight_shape);
 
     // 1. Square the input
     auto input_squared = std::make_shared<ov::opset1::Multiply>(arg_input, arg_input);
@@ -60,7 +60,8 @@ torch::Tensor npu_rmsnorm(torch::Tensor input, torch::Tensor weight, float epsil
 
 torch::Tensor npu_layer_norm(torch::Tensor input, std::vector<int64_t> normalized_shape,
                              torch::Tensor weight, torch::Tensor bias, float epsilon) {
-    std::string key = get_key("layernorm", {input, weight, bias}, std::to_string(epsilon));
+    std::string key = get_key("layernorm", {input, weight, bias},
+                              format_int_list("ns_", normalized_shape) + "_" + format_double(epsilon));
 
     ov::element::Type ov_type = torch_dtype_to_ov(input);
     ov::Shape input_shape = get_ov_shape(input);
@@ -91,14 +92,14 @@ torch::Tensor npu_layer_norm(torch::Tensor input, std::vector<int64_t> normalize
     std::shared_ptr<ov::Node> result = std::make_shared<ov::opset1::Divide>(sub, std_dev);
 
     if (weight.defined() && weight.numel() > 0) {
-        auto arg_weight = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(weight));
+        auto arg_weight = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(weight), get_ov_shape(weight));
         params.push_back(arg_weight);
         inputs.push_back(weight);
         result = std::make_shared<ov::opset1::Multiply>(result, arg_weight);
     }
 
     if (bias.defined() && bias.numel() > 0) {
-        auto arg_bias = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(bias));
+        auto arg_bias = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(bias), get_ov_shape(bias));
         params.push_back(arg_bias);
         inputs.push_back(bias);
         result = std::make_shared<ov::opset1::Add>(result, arg_bias);
@@ -128,12 +129,17 @@ torch::Tensor npu_conv2d(torch::Tensor input, torch::Tensor weight, torch::Tenso
     for (auto d : dilation) { extra += std::to_string(d); extra += ","; }
     extra += std::to_string(groups);
 
+    TORCH_CHECK(groups > 0, "[Intel NPU] conv2d groups must be > 0, got ", groups);
+    TORCH_CHECK(weight.dim() >= 4, "[Intel NPU] conv2d weight must be 4D");
+    TORCH_CHECK(weight.size(0) % groups == 0, "[Intel NPU] conv2d out_channels (", weight.size(0),
+                ") must be divisible by groups (", groups, ")");
+
     std::string key = get_key("conv2d", {input, weight}, extra);
-    if (bias.defined() && bias.numel() > 0) key += "_bias";
+    if (bias.defined() && bias.numel() > 0) key += "_bias_" + get_shape_str(bias);
 
     ov::element::Type ov_type = torch_dtype_to_ov(input);
     auto arg_input = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(input));
-    auto arg_weight = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(weight));
+    auto arg_weight = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(weight), get_ov_shape(weight));
 
     ov::Strides ov_strides(stride.begin(), stride.end());
     ov::CoordinateDiff ov_pads_begin(padding.begin(), padding.end());
@@ -165,7 +171,7 @@ torch::Tensor npu_conv2d(torch::Tensor input, torch::Tensor weight, torch::Tenso
 
     if (bias.defined() && bias.numel() > 0) {
         inputs.push_back(bias);
-        auto arg_bias = std::make_shared<ov::opset1::Parameter>(ov_type, get_ov_shape(bias));
+        auto arg_bias = std::make_shared<ov::opset1::Parameter>(torch_dtype_to_ov(bias), get_ov_shape(bias));
         params.push_back(arg_bias);
 
         auto axes_const = ov::opset1::Constant::create(ov::element::i64, {3}, {0, 2, 3});
@@ -200,9 +206,9 @@ torch::Tensor npu_max_pool2d(torch::Tensor input, std::vector<int64_t> kernel_si
 
     auto rounding_type = ceil_mode ? ov::op::RoundingType::CEIL : ov::op::RoundingType::FLOOR;
 
-    auto op =
-        std::make_shared<ov::opset1::MaxPool>(arg_input, ov_strides, ov_pads_begin, ov_pads_end,
-                                              ov_kernel, rounding_type, ov::op::PadType::EXPLICIT);
+    auto op = std::make_shared<ov::opset8::MaxPool>(arg_input, ov_strides, ov_dilations, ov_pads_begin,
+                                                  ov_pads_end, ov_kernel, rounding_type,
+                                                  ov::op::PadType::EXPLICIT);
 
     auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, ov::ParameterVector{arg_input});
     return execute_op(key, model, {input});

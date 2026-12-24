@@ -171,7 +171,7 @@ def main() -> None:
             else:
                 subprocess.check_output(cmd, cwd=cwd, env=env, stderr=subprocess.STDOUT)
             print("[OK] Native C++ extension built successfully.")
-        except subprocess.CalledProcessError as e:
+        except subprocess.CalledProcessError:
             print("[WARN] C++ compilation failed. Retrying with pure-Python fallback...")
             env["NPU_NO_BUILD_EXT"] = "1"
             pure_python = True

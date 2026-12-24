@@ -20,6 +20,18 @@ from torch.testing import assert_close
 import intel_npu_acceleration as npu
 
 
+@pytest.fixture(autouse=True)
+def _isolate_npu_cache(tmp_path):
+    """Redirect NPU cache to a temp directory so empty_cache() does not wipe workspace npu_cache."""
+    prev_cache_dir = npu.get_cache_dir()
+    npu.set_cache_dir(str(tmp_path / "npu_cache"))
+    try:
+        yield
+    finally:
+        if prev_cache_dir:
+            npu.set_cache_dir(prev_cache_dir)
+
+
 class TestPyTorchBackendConformance:
     # -----------------------------------------------------------------------
     # 1. Device Creation & Properties
