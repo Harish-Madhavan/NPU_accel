@@ -79,7 +79,7 @@ def ensure_dependencies(skip: bool = False, verbose: bool = False) -> None:
         print(f"[OK] OpenVINO detected: {openvino.__version__}")
     except ImportError:
         print("[INFO] Installing OpenVINO and NumPy dependencies...")
-        cmd = [sys.executable, "-m", "pip", "install", "openvino>=2024.0.0", "numpy>=1.24"]
+        cmd = [sys.executable, "-m", "pip", "install", "openvino>=2026.0.0", "numpy>=1.24"]
         if not run_cmd(cmd, verbose=verbose):
             print("[ERROR] Failed to install OpenVINO. Please install manually: pip install openvino numpy")
             sys.exit(1)

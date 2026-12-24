@@ -2,7 +2,7 @@
 # NOTE: torch + openvino are required at *build* time because setup.py uses
 # torch.utils.cpp_extension and links against OpenVINO headers/libs.
 # CI pre-installs them, then builds with --no-build-isolation.
-requires = ["setuptools>=77", "wheel", "torch>=2.1", "openvino>=2024.0.0"]
+requires = ["setuptools>=77", "wheel", "torch>=2.1", "openvino>=2026.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -27,7 +27,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.1",
-    "openvino>=2024.0.0",
+    "openvino>=2026.0.0",
     "numpy>=1.24",
 ]
 

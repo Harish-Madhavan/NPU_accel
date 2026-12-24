@@ -165,7 +165,7 @@ def find_openvino():
     print(
         "WARNING: OpenVINO headers/libs not found. "
         "Building without linking OpenVINO (stub/CPU-fallback mode). "
-        "Set OPENVINO_DIR or `pip install openvino>=2024.0.0` for full NPU support."
+        "Set OPENVINO_DIR or `pip install openvino>=2026.0.0` for full NPU support."
     )
     return [], [], []
 

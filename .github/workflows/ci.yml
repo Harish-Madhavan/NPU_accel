@@ -5,94 +5,161 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  build-and-test:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [windows-latest]
-        python-version: ['3.12']
-      fail-fast: false
-    env:
-      DISTUTILS_USE_SDK: "1"
-      FORCE_CUDA: "0"
-      # CL / _CL_ are read by cl.exe directly (prepended / appended).
-      # CXXFLAGS and CFLAGS are Unix conventions that MSVC ignores.
-      CL: "/std:c++20 /MP /DNOMINMAX /wd4251 /wd4244 /wd4267 /wd4275 /wd4018"
-      _CL_: "/std:c++20 /DNOMINMAX"
-    
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-    
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-        cache: 'pip'
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Set up MSVC (Windows)
-      if: runner.os == 'Windows'
-      uses: ilammy/msvc-dev-cmd@v1
-        
-    - name: Set up Ccache
-      uses: hendrikmuhs/ccache-action@v1.2
-      with:
-        key: ${{ matrix.os }}-python-${{ matrix.python-version }}
-        max-size: 500M
-        
-    - name: Install dependencies & build extension
-      run: |
-        # Ensure MSVC link.exe is found before Git's /usr/bin/link (Unix coreutils)
-        # which shadows it under Git Bash and breaks the DLL linker step.
-        # VCToolsInstallDir is set by ilammy/msvc-dev-cmd.
-        MSVC_BIN="$(cygpath "$VCToolsInstallDir")/bin/HostX64/x64"
-        export PATH="$MSVC_BIN:$PATH"
-        if [ -f "/usr/bin/link" ]; then mv /usr/bin/link /usr/bin/link.bak 2>/dev/null || true; fi
-        python -m pip install --upgrade pip setuptools wheel
-        pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-        pip install openvino
-        pip install ninja pytest pytest-cov build ruff
-        # Decline OpenVINO telemetry on CI runners: its Windows network send
-        # has no timeout and runs in a non-daemon thread, which hangs test
-        # processes indefinitely when the network stalls.
-        opt_in_out --opt_out || true
-        cd intel_npu_lib
-        python setup.py build_ext --inplace
-        # Reuse the inplace-built _C binary instead of compiling a second time:
-        # the editable install maps the package to src/, where the .pyd lives.
-        NPU_NO_BUILD_EXT=1 pip install --no-build-isolation --no-deps -e .
-      shell: bash
-        
-    - name: Run linter
-      run: |
-        ruff check ./intel_npu_lib
-      shell: bash
-        
-    - name: Run test suite with coverage
-      run: |
-        cd intel_npu_lib
-        pytest -v --cov=intel_npu_acceleration --cov-report=html --cov-report=xml tests/
-      shell: bash
-      
-    - name: Build Wheel
-      run: |
-        MSVC_BIN="$(cygpath "$VCToolsInstallDir")/bin/HostX64/x64"
-        export PATH="$MSVC_BIN:$PATH"
-        python -m build --wheel --no-isolation ./intel_npu_lib
-      shell: bash
-        
-    - name: Upload Built Wheel Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: wheels-${{ matrix.os }}-python-${{ matrix.python-version }}
-        path: intel_npu_lib/dist/*.whl
-        if-no-files-found: warn
-        
-    - name: Upload Test Coverage HTML Report
-      uses: actions/upload-artifact@v4
-      with:
-        name: coverage-report-${{ matrix.os }}-python-${{ matrix.python-version }}
-        path: intel_npu_lib/htmlcov/
-        if-no-files-found: ignore
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ruff
+        run: python -m pip install --upgrade ruff
+
+      - name: Run ruff linter
+        run: ruff check .
+
+  build-and-test:
+    name: Build & Test (${{ matrix.os }} / py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python-version: '3.12'
+          - os: ubuntu-latest
+            python-version: '3.12'
+    defaults:
+      run:
+        shell: bash
+    env:
+      FORCE_CUDA: "0"
+      DISTUTILS_USE_SDK: ${{ runner.os == 'Windows' && '1' || '' }}
+      # CL / _CL_ are read directly by cl.exe (prepended / appended).
+      # CXXFLAGS and CFLAGS are Unix conventions that MSVC ignores.
+      CL: ${{ runner.os == 'Windows' && '/std:c++20 /MP /DNOMINMAX /wd4251 /wd4244 /wd4267 /wd4275 /wd4018' || '' }}
+      _CL_: ${{ runner.os == 'Windows' && '/std:c++20 /DNOMINMAX' || '' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: intel_npu_lib/pyproject.toml
+
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Set up Ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ matrix.os }}-python-${{ matrix.python-version }}
+          max-size: 500M
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install openvino
+          pip install ninja pytest pytest-cov build
+          # Decline OpenVINO telemetry on CI runners: its Windows network send
+          # has no timeout and runs in a non-daemon thread, which hangs test
+          # processes indefinitely when the network stalls.
+          opt_in_out --opt_out || true
+
+      - name: Build native extension & install package
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # Ensure MSVC link.exe is found before Git's /usr/bin/link (Unix coreutils)
+            # which shadows it under Git Bash and breaks the DLL linker step.
+            MSVC_BIN="$(cygpath "$VCToolsInstallDir")/bin/HostX64/x64"
+            export PATH="$MSVC_BIN:$PATH"
+            if [ -f "/usr/bin/link" ]; then mv /usr/bin/link /usr/bin/link.bak 2>/dev/null || true; fi
+          fi
+          cd intel_npu_lib
+          python setup.py build_ext --inplace
+          # Reuse the inplace-built _C binary instead of compiling a second time:
+          # the editable install maps the package to src/, where the extension lives.
+          NPU_NO_BUILD_EXT=1 pip install --no-build-isolation --no-deps -e .
+
+      - name: Run test suite with coverage
+        run: |
+          cd intel_npu_lib
+          pytest -v -rs \
+            --cov=intel_npu_acceleration \
+            --cov-report=term-missing:skip-covered \
+            --cov-report=html \
+            --cov-report=xml \
+            --junitxml=test-results.xml \
+            tests/
+
+      - name: Build wheel
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            MSVC_BIN="$(cygpath "$VCToolsInstallDir")/bin/HostX64/x64"
+            export PATH="$MSVC_BIN:$PATH"
+          fi
+          python -m build --wheel --no-isolation ./intel_npu_lib
+
+      - name: Smoke-test built wheel
+        run: |
+          WHEEL="$(ls intel_npu_lib/dist/*.whl | head -n 1)"
+          echo "Inspecting wheel: $WHEEL"
+          python - "$WHEEL" <<'PY'
+          import sys, zipfile
+
+          wheel = sys.argv[1]
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+
+          assert any(n.endswith("py.typed") for n in names), "Missing py.typed in wheel"
+          assert any(
+              n.startswith("intel_npu_acceleration/_C.") and (n.endswith(".pyd") or n.endswith(".so"))
+              for n in names
+          ), f"Missing compiled _C extension in wheel. Found: {[n for n in names if '_C' in n]}"
+          print(f"Wheel contents verified ({len(names)} files).")
+          PY
+          pip install --no-deps --force-reinstall "$WHEEL"
+          intel-npu-info
+
+      - name: Upload built wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-python-${{ matrix.python-version }}
+          path: intel_npu_lib/dist/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test results and coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.os }}-python-${{ matrix.python-version }}
+          path: |
+            intel_npu_lib/test-results.xml
+            intel_npu_lib/coverage.xml
+            intel_npu_lib/htmlcov/
+          if-no-files-found: ignore
+          retention-days: 14

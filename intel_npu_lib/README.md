@@ -38,7 +38,7 @@ print(npu.is_available(), npu.get_device_name(), npu.device_count())
 ## Test Suite & Verification
 
 ```bash
-pytest  # 339 tests passing, 0 warnings, 0 errors
+pytest  # 363 tests collected across 38 test files
 ```
 
 ## Run Small Language Model (SLM)

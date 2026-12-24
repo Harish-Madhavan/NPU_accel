@@ -1,9 +1,11 @@
 # 🚀 Intel NPU Acceleration Library
 
-![Intel NPU Acceleration Banner](docs/assets/banner.png)
+![Intel NPU Acceleration Banner](intel_npu_lib/docs/assets/banner.png)
 
-[![Intel](https://img.shields.io/badge/Intel-OpenVINO-blue)](https://github.com/openvinotoolkit/openvino)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B-red)](https://pytorch.org/)
+[![CI](https://github.com/Harish-Madhavan/NPU_accel/actions/workflows/ci.yml/badge.svg)](https://github.com/Harish-Madhavan/NPU_accel/actions/workflows/ci.yml)
+[![Intel](https://img.shields.io/badge/Intel-OpenVINO%202026%2B-blue)](https://github.com/openvinotoolkit/openvino)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-red)](https://pytorch.org/)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![NPU](https://img.shields.io/badge/Hardware-Intel--NPU-brightgreen)](https://www.intel.com/content/www/us/en/products/docs/processors/core-ultra/ai-pc.html)
 
 **Intel NPU Acceleration** is a high-performance, drop-in PyTorch backend extension that bridges standard PyTorch workflows and the dedicated **Neural Processing Unit (NPU)** found in modern Intel® Core™ Ultra processors.
@@ -20,7 +22,9 @@
 - [🏋️ Seamless Training on NPU](#️-seamless-training-on-npu)
 - [💾 Stateful LLM KV-Caching](#-stateful-llm-kv-caching)
 - [📋 Supported Operators](#-supported-operators)
+- [📂 Examples & Documentation](#-examples--documentation)
 - [🧪 Testing & Verification](#-testing--verification)
+- [🗺️ Roadmap](#️-roadmap)
 
 ---
 
@@ -44,9 +48,10 @@ When you use `intel_npu_acceleration`, the following hardware optimizations are 
 | **Processor** | Intel® Core™ Ultra (Series 1 or newer) | Intel® Core™ Ultra 7 / 9 |
 | **NPU Driver** | Intel® NPU Driver version 31.0.100.x | Latest version from [Intel Support](https://www.intel.com/content/www/us/en/support/articles/000095856/processors.html) |
 | **OS** | Windows 11 (64-bit) / Ubuntu 22.04 LTS | Windows 11 |
-| **Python** | 3.10 | 3.11+ / 3.12+ / 3.13+ |
-| **PyTorch** | 2.1.0 | 2.2.0+ / 2.6.0+ |
-| **OpenVINO** | 2023.3 | 2024.x+ |
+| **Python** | 3.10 | 3.12 (tested in CI) |
+| **PyTorch** | 2.1.0 | 2.4+ / 2.6+ |
+| **OpenVINO** | 2026.0.0 | Latest 2026.x+ |
+| **NumPy** | 1.24 | Latest compatible |
 
 ---
 
@@ -96,6 +101,10 @@ python -m intel_npu_acceleration --info
 
 # Run end-to-end hardware acceleration verification self-test
 python -m intel_npu_acceleration --self-test
+
+# Print version info or clear the on-disk compiled-model cache
+python -m intel_npu_acceleration --version
+python -m intel_npu_acceleration --clear-cache
 ```
 Or directly from Python:
 ```python
@@ -110,7 +119,7 @@ npu.self_test()  # Verifies hardware, PyTorch device placement, and numerics
 | Symptom | Fix |
 | :--- | :--- |
 | `cl.exe not found` / MSVC error | Install VS 2022 *Desktop development with C++*, or run from a Developer Prompt / `python install.py` |
-| OpenVINO headers/libs not found (stub-mode warning) | `pip install "openvino>=2024.0.0"`, or set `OPENVINO_DIR` to a toolkit install |
+| OpenVINO headers/libs not found (stub-mode warning) | `pip install "openvino>=2026.0.0"`, or set `OPENVINO_DIR` to a toolkit install |
 | `pip install -e .` downloads a huge CUDA torch | Pre-install CPU torch first: `pip install torch --index-url https://download.pytorch.org/whl/cpu` |
 | Compiled-model cache grows unbounded | Set `INTEL_NPU_CACHE_DIR` (or `NPU_CACHE_DIR`) to a dedicated folder; prune with `python -m intel_npu_acceleration --clear-cache` |
 | No NPU hardware | Library still imports and falls back to CPU; `npu.is_available()` returns `False` |
@@ -173,12 +182,12 @@ with torch.autocast(device_type="npu", dtype=torch.float16):
 
 ## 🏋️ Seamless Training on NPU
 
-Both forward inference and backward autograd passes are accelerated on the NPU, paired with fused hardware optimizers (`NPUAdam`, `NPUSGD`):
+Both forward inference and backward autograd passes are accelerated on the NPU, paired with fused hardware optimizers (`NPUAdam`, `NPUAdamW`, `NPUSGD`) and `clip_grad_norm_`:
 
 ```python
 import torch
 import intel_npu_acceleration as npu
-from intel_npu_acceleration.optim import NPUAdam
+from intel_npu_acceleration.optim import NPUAdamW, clip_grad_norm_
 
 # Build model using NPU drop-in layers (or standard PyTorch modules)
 model = torch.nn.Sequential(
@@ -188,7 +197,7 @@ model = torch.nn.Sequential(
 )
 
 criterion = npu.nn.MSELoss()
-optimizer = NPUAdam(model.parameters(), lr=1e-3)
+optimizer = NPUAdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
 
 x = torch.randn(16, 128)
 target = torch.randn(16, 10)
@@ -199,9 +208,12 @@ for epoch in range(10):
     pred = model(x)
     loss = criterion(pred, target)
     loss.backward()      # Level Zero accelerated backward pass!
+    clip_grad_norm_(model.parameters(), max_norm=1.0)
     optimizer.step()     # Fused NPU hardware optimizer step!
     print(f"Epoch {epoch}: Loss = {loss.item():.4f}")
 ```
+
+Weight quantization (INT8 per-channel and packed INT4) is also available via `npu.quantize(...)` and `npu.functional.quantized_linear`.
 
 ---
 
@@ -233,11 +245,28 @@ from intel_npu_acceleration.llm import NPUCausalLM
 model = NPUCausalLM.from_pretrained("HuggingFaceTB/SmolLM2-135M", max_seq_len=256)
 
 # Generate text with zero CPU host-to-device KV transfer overhead
-output = model.generate("The capital of France is", max_new_tokens=40, temperature=0.7)
+output = model.generate(
+    "The capital of France is",
+    max_new_tokens=40,
+    temperature=0.7,
+    top_k=50,
+    top_p=0.95,
+    repetition_penalty=1.1,
+)
 print(output)
+
+# Or stream tokens as they are decoded
+for chunk in model.stream_generate("The capital of France is", max_new_tokens=40):
+    print(chunk, end="", flush=True)
 ```
 
-The direct stateful loader also supports Hugging Face Llama and Mistral checkpoints with SiLU/SwiGLU MLPs, standard RoPE, and bias-free projections. Mistral sliding-window attention and tied input/output embeddings are handled. Other model families can use the general PyTorch compiler path (`torch.compile(model, backend="npu")`) when their operators are supported; incompatible causal-LM features are rejected with a configuration error instead of failing partway through weight loading.
+The direct stateful loader (`NPUCausalLM`) supports Hugging Face **`llama`**, **`mistral`**, **`qwen2`**, **`qwen3`**, **`gemma2`**, and **`phi3`** checkpoints with:
+- `silu`/`swish`, `gelu`, and `gelu_pytorch_tanh` MLP activations
+- `default`, `linear`, and `llama3` RoPE scaling
+- Mistral sliding-window attention and tied input/output embeddings
+- Bias-free MLP projections (unsupported architectures/features fail fast with a `ValueError`)
+
+Other model families can use the general PyTorch compiler path (`torch.compile(model, backend="npu")`) when their operators are supported.
 
 For tokenizers with a chat template, pass role/content messages directly:
 
@@ -288,13 +317,43 @@ For a full operator matrix comparing Eager Mode, Graph Mode, and Autograd Backwa
 
 ---
 
+## 📂 Examples & Documentation
+
+### Bundled Examples (`examples/`)
+| Script | Purpose |
+| :--- | :--- |
+| [`examples/smollm2.py`](examples/smollm2.py) | SmolLM2-135M / Instruct autoregressive generation via `NPUCausalLM` |
+| [`examples/tiny_llama.py`](examples/tiny_llama.py) | Stateful Llama-style decoder inference demo |
+| [`examples/mnist_training.py`](examples/mnist_training.py) | End-to-end training loop on Intel NPU |
+| [`examples/async_pipelined_inference.py`](examples/async_pipelined_inference.py) | Multi-stream async pipelining and `batch_infer` throughput demo |
+| [`examples/benchmark_npu_matmul.py`](examples/benchmark_npu_matmul.py) | Matrix multiplication latency and TFLOPS benchmark |
+| [`examples/benchmark_vanilla_openvino_matmul.py`](examples/benchmark_vanilla_openvino_matmul.py) | Vanilla OpenVINO baseline MatMul benchmark |
+| [`examples/profile_npu_models.py`](examples/profile_npu_models.py) | Model profiling script |
+
+### Guides (`intel_npu_lib/docs/`)
+- [Getting Started](intel_npu_lib/docs/getting_started.md) — environment setup and first steps
+- [Stateful Memory](intel_npu_lib/docs/stateful_memory.md) — `NPUStatefulKVCache` and hardware state registers
+- [Async Pipeline](intel_npu_lib/docs/async_pipeline.md) — multi-stream async execution and buffer leasing
+- [Hybrid Partitioning](intel_npu_lib/docs/hybrid_partitioning.md) — automatic NPU/CPU graph splitting
+- [Developer Guide](intel_npu_lib/docs/developer_guide.md) — extending operators and backend internals
+
+---
+
 ## 🧪 Testing & Verification
 
 Run the full automated test suite:
 ```powershell
+cd intel_npu_lib
 pytest
 ```
-* **Status**: 339 tests passing with 0 warnings and 0 errors across 120+ parametrized test suites (upstream `torch.jit.trace` deprecation warnings from OpenVINO conversion are suppressed both in-library and via pytest `filterwarnings`).
+* **Status**: 363 tests collected across 38 test files (hardware-only `@pytest.mark.npu` tests automatically skip when no NPU driver is present; upstream `torch.jit.trace` deprecation warnings from OpenVINO conversion are suppressed both in-library and via pytest `filterwarnings`).
+
+### Continuous Integration
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs automatically on pushes/PRs to `main` (and on manual `workflow_dispatch`):
+- **Lint**: Runs `ruff check .` in a fast parallel Ubuntu job across the package, `examples/`, and root `setup.py`.
+- **Build & Test**: Runs on `windows-latest` and `ubuntu-latest` with **Python 3.12**, compiling the C++20 `_C` extension (with `ccache`), installing the package, running `pytest` with coverage and JUnit XML reporting, and disabling OpenVINO telemetry (`opt_in_out --opt_out`).
+- **Wheel Verification**: Builds the wheel, verifies it bundles `py.typed` and the compiled `_C` extension (`.pyd`/`.so`), reinstalls it, and smoke-tests `intel-npu-info`.
+- **Artifacts**: Uploads built wheels plus test/coverage reports (`test-results.xml`, `coverage.xml`, `htmlcov/`) with 14-day retention.
 
 ---
 

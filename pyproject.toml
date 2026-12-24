@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel", "torch>=2.1", "openvino>=2024.0.0"]
+requires = ["setuptools>=77", "wheel", "torch>=2.1", "openvino>=2026.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -21,7 +21,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.1",
-    "openvino>=2024.0.0",
+    "openvino>=2026.0.0",
     "numpy>=1.24",
 ]
 
